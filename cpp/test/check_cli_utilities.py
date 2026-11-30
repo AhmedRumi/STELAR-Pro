@@ -56,7 +56,8 @@ def main():
     records.append({"case": "tag-only-map-and-inference-map-rejection", "status": "PASS"})
     legacy_j, legacy_c = a.work / "java.consensus", a.work / "native.consensus"
     run(java + ["--verify-greedy-consensus", "-o", str(legacy_j)], "legacy.java")
-    run(native + ["--cpu", "--verify-greedy-consensus", "-o", str(legacy_c)], "legacy.native")
+    run(native + ["--cpu", "--intersection", "I2", "--verify-greedy-consensus", "-o", str(legacy_c)],
+        "legacy.native")
     assert legacy_j.read_text() == legacy_c.read_text()
     records.append({"case": "legacy-consensus-reference-verifier-bridge", "status": "PASS"})
 

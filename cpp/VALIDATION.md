@@ -1,5 +1,139 @@
 # C++17 port validation
 
+## I2 default validation, 2026-11-30
+
+`--intersection I2` is now the production default for all three native modes,
+including fixed-tree scoring, s3 backbone DPs and focused placement queries.
+`--intersection I1` preserves the previous bitset/popcount implementation.
+Java production sources and original JNI sources were not changed.
+
+I2 retains constant-sized source/range tuples, optional range lists, and shared
+immutable leaf orderings with sparse all-copy position rows. It does not retain
+one n-bit mask per candidate/observed clade. Distinct-species sum/XOR fingerprints
+are built using small-to-large occurrence-bag merging; equal fingerprints are
+verified by exact species membership. Scalar source scans use previous-copy
+positions; target membership uses binary search. Completed node arrays remain
+disposable, while source indexes referenced by novel canonical sets survive.
+Compact DISCO components, bounded parallel processing, direct group matrices,
+cooperative CUDA partition reduction and exact 64/128-bit scores remain in use.
+
+Final frozen-source checks:
+
+| Area | Result |
+|---|---|
+| Make CPU/CUDA executables and existing core/S4/S6/CUDA regressions | Pass |
+| Indexed CPU oracles | 7 groups pass: sparse rows, duplicate copies, ranges/complements/multi-ranges, collisions, lifetimes, partitions/focus, cross lookup and >64-bit scores |
+| Indexed CUDA oracles | Pass: strict-device weights/focus, batching, nonresident staging, memory limits, exact ordered cross-tree joins, full two-seed collisions, multi-range/complement tuples and capacity-one output |
+| I1/I2/frozen-I1 CLI comparisons | 225 comparisons, 0 failures; all three modes, CPU 1/4 workers, strict CUDA, cross/exhaustive, fixed-tree scoring; every I2 cross-tree call verified on GPU |
+| Default and selector parsing | I2 default; I1/I2 overrides, option order, lowercase/equals syntax and invalid-value rejection pass |
+| Fresh Java CPU reference versus native CPU/CUDA | Original 33 cases, 0 failures |
+| Actual Java GPU reference versus native CPU/CUDA | 33 cases, 0 failures; Java CUDA cross-tree phase and absence of fallback asserted explicitly |
+| Active s3 versus Java CPU | 12 cases: 101/137/200 species, 1/4 rounds and 1/4 workers; exact score, rooted topology and every weight-call split count match |
+| Active s3 strict CUDA versus Java | 100/101/2,000-species boundary/scale checks, plus four-round cross-tree checks at 137/200 species with seed -17; all match |
+| Active s3 cross-tree: Java GPU versus native GPU | Six cases pass: 100/101/200/2,000 species (one round), 137/200 species (four rounds, seed -17); rooted topology, exact scores and every weight-call split count match |
+| Isolated temporary builds | Eight CPU/CUDA executables built without replacing archives; 24 CPU and 14 strict-CUDA checks pass for duplication-scope, guide-bounded, top-down and partition-DP |
+| Full real-input replay | All s1/s2/s3 modes match Java on sim200_dup1_loss1 R1, all 1,000 families |
+| CLI utilities/diagnostics | 11 groups pass |
+| AddressSanitizer + UndefinedBehaviorSanitizer | Indexed CPU suite passes; leak detection disabled for this environment |
+| Physical-outside polytomy oracle | Actual unchanged Java parser/hash/partition/weight classes confirm I2's correction below |
+| Compute Sanitizer for the new CUDA cross path | Not installed; skip recorded explicitly, not counted as a passed memcheck |
+
+The native CLI comparisons check rooted topology, candidate clade identities,
+objective/final scores and every backbone/final scored-split count, not just RF.
+[Latest commands and native evidence](validation/intersection-i2-gpu-cross-20261130/native/cli.log),
+[fresh Java CPU comparisons](validation/intersection-i2-20261130/final-java-cpu/results.json),
+[fresh Java CPU/CUDA comparisons](validation/intersection-i2-20261130/final-java-gpu/results.json),
+[active-s3 CPU comparisons](validation/intersection-i2-20261130/final-java-s3-cpu/parity.json)
+and [utility checks](validation/intersection-i2-20261130/final-utilities/results.json)
+are saved separately from earlier experiments.
+Additional [CUDA boundary/scale results](validation/intersection-i2-20261130/final-java-s3-gpu-boundaries/parity.json),
+[CUDA cross-tree/seed checks](validation/intersection-i2-20261130/final-java-s3-gpu-cross/parity.json)
+and [full real-input results](validation/intersection-i2-20261130/final-real-r1/results.json)
+include commands, trees, logs and comparison evidence.
+The completed GPU cross-tree port has separate
+[actual Java-GPU CLI evidence](validation/intersection-i2-gpu-cross-20261130/java-gpu/results.json),
+[GPU cross-tree boundary/scale comparisons](validation/intersection-i2-gpu-cross-20261130/java-gpu-s3-boundaries/parity.json),
+[four-round GPU comparisons](validation/intersection-i2-gpu-cross-20261130/java-gpu-s3-four-rounds/parity.json)
+and [native GPU memory-check availability record](validation/intersection-i2-gpu-cross-20261130/native/gpu-memcheck.log).
+
+Fresh isolated temporary executables are under
+[the temporary validation bin directory](validation/intersection-i2-gpu-cross-20261130/temporary/bin/).
+Their [CPU checks](validation/intersection-i2-gpu-cross-20261130/temporary/smoke-cpu.json)
+and [GPU checks](validation/intersection-i2-gpu-cross-20261130/temporary/smoke-gpu.json)
+match I1/I2 topology, clades, exact scores and every intermediate weight call.
+The active partition-DP test executed 33 I2 weight calls and 33 indexed CUDA
+cross-tree calls, covering partition DPs as well as backbones and final inference.
+[Binary manifests](validation/intersection-i2-gpu-cross-20261130/temporary/manifest-gpu.json)
+confirm historical temporary executables were not overwritten.
+
+The full real-input replay uses the same species-mapped estimated R1 input as
+the historical validation (201 labels including the outgroup). Exact results:
+
+| Native I2 / Java mode | Final score | Scored splits, in call order |
+|---|---:|---|
+| s1 / S1 | 198,994,798 | 10,155 |
+| s2 / S4 | 433,588,088 | 57,513 |
+| s3 / S6 | 433,606,852 | Backbones 5,708 / 5,803 / 5,793 / 5,860; final 211 |
+
+One inference ran at a time with four workers and strict CUDA. This replay
+checks correctness; it is not a new ten-replicate timing comparison.
+Those real-input runs use the default cross-tree-off setting; GPU cross-tree
+coverage is supplied by the dedicated tests above.
+
+One deliberate I1/I2 difference is preserved and tested. In tagged
+`(((A,B)S,C,D)S,A)D;`, the non-root polytomy contains all observed species,
+but an A copy also exists physically outside it. Java admits that partition;
+I2 does likewise (two partitions and AB|CD split weight 2). Existing I1 omits
+it (one partition, weight 0). The observed-set difference is empty, but the
+physical outside occurrence range is not. This is a Java-parity correction,
+not a change in completion, candidate admission, or the triplet objective.
+The executable [Java oracle](test/JavaPolytomyReference.java) and
+[its result](validation/intersection-i2-20261130/java-polytomy/result.json)
+document the distinction.
+
+I2 optional cross-tree construction now has a native indexed CUDA path, including
+s3 backbone calls; GPU mode no longer bypasses it for I2. Like Java, it bins
+candidate sides by size and searches residual sum/XOR fingerprints on-device.
+Both CPU and CUDA now probe the residual hash before performing exact indexed
+subset/disjoint checks on possible matches. The CUDA path retains shared sparse
+indexes rather than converting candidates to bitsets. Bounded parent/side tiles
+prove the output fits the configured capacity, including a one-transition cap;
+host sorting restores deterministic CPU-equivalent insertion order. GPU errors
+fall back only in non-strict mode. The log marks each CUDA I2 cross-tree call.
+
+Triplet weights and focused placement queries continue to use indexed CUDA.
+DISCO missing-scope masks are independent and remain trimmed masks. No full
+split-by-partition score table or global triplet tensor is allocated. Java's
+own GPU cross-tree path operates on fingerprints alone and handles root splits
+on CPU; the native path additionally verifies exact set membership and can
+handle the root on-device without changing the resulting candidate set.
+
+Both Make executables were rebuilt here. CMake source/test lists were updated,
+but CMake is not installed in this session, so a new CMake build was not tested.
+The archived temporary executables were not rebuilt or overwritten; fresh
+isolated test executables were built from the adjusted recipes/sources. These are
+correctness checks, not a controlled I1-versus-I2 performance study; the timings
+below predate I2 and must not be presented as I2 measurements.
+
+Reproduce the I2-specific checks from the repository root:
+
+```bash
+make -C cpp -j4 test
+make -C cpp -j4 test-gpu
+python3 cpp/test/check_intersection_cli.py --native cpp/bin/stelar-pro-cpp-cpu \
+  --gpu cpp/bin/stelar-pro-cpp --output cpp/validation/intersections
+python3 cpp/test/parity.py --native cpp/bin/stelar-pro-cpp-cpu \
+  --gpu cpp/bin/stelar-pro-cpp --java-gpu --output cpp/validation/java-gpu
+python3 cpp/test/check_s6_reference.py --native cpp/bin/stelar-pro-cpp \
+  --gpu --java-gpu --cross-tree --taxa 100 101 200 2000 --rounds 1 --threads 4 \
+  --work cpp/validation/s3-gpu-cross
+javac -sourcepath src -d cpp/validation/java-polytomy cpp/test/JavaPolytomyReference.java
+java -cp cpp/validation/java-polytomy JavaPolytomyReference \
+  cpp/test/fixtures/i2_physical_outside.trees cpp/validation/java-polytomy/result.json
+```
+
+## Historical I1 port validation, 2026-11-27
+
 Validated locally on 2026-11-27. Only the new `cpp/` tree was changed; production
 Java and original native/JNI sources were not edited. Reference classes were
 compiled freshly from the existing Java sources, not taken from an old jar.
@@ -166,7 +300,8 @@ above is complete; both native modes finished the full 2,000-species/1,000-famil
 R1 input, while a fresh large Java comparison was stopped at the user's request.
 The separate 2,000-species synthetic test is an integration/scale check with
 12 families.
-Large candidate spaces still require substantial bitset storage and weight work.
+Large candidate spaces still require substantial set/index storage and weight
+work (bitsets in I1, shared indexes and tuples in I2).
 
 See [README.md](README.md#options-and-compatibility) for the native exact-score
 policy, diagnostic TSV formats, dormant legacy selectors and the explicitly

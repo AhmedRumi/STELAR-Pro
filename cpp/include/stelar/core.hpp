@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -18,6 +19,7 @@ using Id = uint32_t;
 constexpr Id none = std::numeric_limits<Id>::max();
 using Bits = std::vector<uint64_t>;
 using Score = unsigned __int128;
+enum class Intersection { I1, I2 };
 void trim(Bits &);
 Bits singleton(Id);
 Bits full_set(size_t);
@@ -68,6 +70,7 @@ std::string newick(const Tree &, const Registry &, bool event_tags = false);
 Tree restrict_tree(const Tree &, const std::vector<int> &);
 std::vector<Tree> restrict_genes(const std::vector<Tree> &, const std::vector<Id> &, size_t);
 struct Config {
+    Intersection intersection = Intersection::I2;
     int mode = 1, threads = 1, seeds = 2, rounds = 4;
     int64_t seed = 0xDEADBEEFCAFE;
     enum Compute { AUTO, CPU, GPU } compute = AUTO;
@@ -98,8 +101,27 @@ struct JavaRandom {
     int64_t next_long();
     void shuffle(std::vector<Id> &);
 };
+// Shared immutable occurrence indexes. Rows exist only for observed species,
+// not for every taxon in the global registry. No node graph is retained.
+struct IndexedTree {
+    std::vector<Id> leaves, taxa, offsets, positions, previous;
+    explicit IndexedTree(std::vector<Id>);
+    bool contains(Id, uint32_t, uint32_t, bool complement = false) const;
+};
+struct RangeSpan { uint32_t lo, hi; };
+struct IndexedRange {
+    Id tree;
+    uint32_t lo, hi, count, range_offset = 0, range_count = 0, complement = 0;
+};
+struct SetFingerprint {
+    std::array<uint64_t, 2> sums{{0, 0}}, xors{{0, 0}};
+    uint32_t count = 0;
+};
+SetFingerprint indexed_fingerprint(const std::vector<Id> &);
 class SetPool {
   public:
+    explicit SetPool(Intersection mode = Intersection::I1) : mode_(mode) {}
+    bool indexed() const { return mode_ == Intersection::I2; }
     struct Record {
         uint64_t offset;
         uint32_t words, count;
@@ -107,17 +129,39 @@ class SetPool {
     Id intern(const Bits &);
     Id find(const Bits &) const;
     Bits bits(Id) const;
+    Id intern_range(const std::shared_ptr<const IndexedTree> &, uint32_t, uint32_t,
+                    bool, const SetFingerprint &);
+    Id intern_ranges(const std::shared_ptr<const IndexedTree> &,
+                     const std::vector<RangeSpan> &, bool, const SetFingerprint &);
+    Id find_difference(Id parent, Id child) const;
+    std::vector<Id> member_ids(Id) const;
+    bool contains(Id, Id taxon) const;
+    uint64_t first_hash(Id) const;
+    std::vector<std::shared_ptr<const IndexedTree>> indexed_trees;
+    std::vector<IndexedRange> range_records;
+    std::vector<RangeSpan> ranges;
+    std::vector<SetFingerprint> fingerprints;
     uint32_t count(Id i) const {
         return records.at(i).count;
     }
     uint32_t intersect(Id, const SetPool &, Id) const;
     const uint64_t *data(Id i) const {
+        if (indexed())
+            throw std::logic_error("I2 sets use indexed ranges, not bitset storage");
         return arena.data() + records[i].offset;
     }
     std::vector<Record> records;
     std::vector<uint64_t> arena;
 
   private:
+    Intersection mode_;
+    std::unordered_map<const IndexedTree *, Id> indexed_tree_ids;
+    void indexed_rehash(size_t);
+    Id find_indexed_members(const std::vector<Id> &) const;
+    Id intern_indexed(const std::shared_ptr<const IndexedTree> &,
+                      const RangeSpan *, size_t, bool, const SetFingerprint &);
+    bool equal_indexed(Id, const IndexedTree &, const RangeSpan *, size_t, bool) const;
+    friend struct CandidateSpace;
     std::vector<Id> slots;
     void rehash(size_t);
 };
@@ -125,7 +169,7 @@ struct Split {
     Id parent, left, right;
 };
 struct CandidateSpace {
-    explicit CandidateSpace(size_t);
+    explicit CandidateSpace(size_t, Intersection = Intersection::I1);
     SetPool sets;
     Id root;
     size_t taxa;
@@ -149,11 +193,15 @@ struct Observation {
     uint32_t children, frequency;
 };
 struct Observations {
+    explicit Observations(Intersection mode = Intersection::I1) : sets(mode) {}
     SetPool sets;
     std::vector<Id> child_sets;
     std::vector<Observation> partitions;
 };
-Observations build_observations(const std::vector<Tree> &);
+Observations build_observations(const std::vector<Tree> &, Intersection = Intersection::I1);
+void indexed_add_tree(CandidateSpace &, const Tree &, bool);
+Observations build_indexed_observations(const std::vector<Tree> &);
+uint32_t indexed_intersection(const SetPool &, Id, const SetPool &, Id);
 Score split_weight(const SetPool &, Id, Id, const Observations &);
 struct InferenceResult {
     Tree tree;

@@ -1,6 +1,7 @@
 // Standalone CUDA backend. All ownership stays in C++; no JNI arrays or objects
-// cross the device boundary. Original species sets are packed, duplicate-free
-// bitsets, so multicopy leaves never multiply an intersection or a triplet.
+// cross the device boundary. I1 uses packed species bitsets; I2 uploads only
+// immutable indexed leaf orderings and subtree range tuples. Both count each
+// species once, regardless of the number of gene copies.
 #include "stelar/core.hpp"
 #include <climits>
 #include <cmath>
@@ -47,6 +48,12 @@ template <class T> class DeviceArray {
     }
     size_t bytes() const {
         return capacity_ * sizeof(T);
+    }
+    void release() {
+        if (ptr_)
+            check(cudaFree(ptr_), "release device array");
+        ptr_ = nullptr;
+        capacity_ = 0;
     }
     void reserve(size_t n) {
         if (n <= capacity_)
@@ -328,6 +335,407 @@ void pack_candidates(const CandidateSpace &space, const std::vector<Id> &ids, si
     }
 }
 
+// I2 mirrors Java's smaller-side range traversal. No candidate or observation
+// is expanded into a species bitset, including when its source tree is staged.
+struct GIndexedTree {
+    uint64_t leaves, taxa, offsets, positions;
+    uint32_t leaf_count, taxon_count;
+};
+struct IndexedView {
+    const GIndexedTree *trees;
+    const Id *leaves, *taxa, *offsets, *positions, *previous;
+    const IndexedRange *sets;
+    const RangeSpan *ranges;
+};
+struct PackedIndexed {
+    std::vector<GIndexedTree> trees;
+    std::vector<Id> leaves, taxa, offsets, positions, previous;
+    std::vector<IndexedRange> sets;
+    std::vector<RangeSpan> ranges;
+    std::vector<Id> children;
+    std::vector<GPart> parts;
+    std::unordered_map<Id, Id> tree_map, set_map;
+    size_t bytes() const {
+        size_t result = 0;
+        auto add = [&](size_t count, size_t item) {
+            size_t extra = multiply_size(count, item);
+            if (extra > std::numeric_limits<size_t>::max() - result)
+                throw std::length_error("CUDA indexed forest size overflow");
+            result += extra;
+        };
+        add(trees.size(), sizeof(GIndexedTree));
+        for (size_t count : {leaves.size(), taxa.size(), offsets.size(), positions.size(), previous.size()})
+            add(count, sizeof(Id));
+        add(sets.size(), sizeof(IndexedRange));
+        add(ranges.size(), sizeof(RangeSpan));
+        add(children.size(), sizeof(Id));
+        add(parts.size(), sizeof(GPart));
+        return result;
+    }
+    size_t extra_set_bytes(const SetPool &pool, Id id) const {
+        if (set_map.count(id))
+            return 0;
+        const auto &r = pool.range_records.at(id);
+        size_t bytes = sizeof(IndexedRange) + r.range_count * sizeof(RangeSpan);
+        if (!tree_map.count(r.tree)) {
+            const auto &t = *pool.indexed_trees.at(r.tree);
+            bytes += sizeof(GIndexedTree) +
+                     (t.leaves.size() + t.taxa.size() + t.offsets.size() + t.positions.size() +
+                      t.previous.size()) *
+                         sizeof(Id);
+        }
+        return bytes;
+    }
+    Id append_set(const SetPool &pool, Id id) {
+        auto found = set_map.find(id);
+        if (found != set_map.end())
+            return found->second;
+        IndexedRange r = pool.range_records.at(id);
+        auto tree = tree_map.find(r.tree);
+        if (tree == tree_map.end()) {
+            const auto &t = *pool.indexed_trees.at(r.tree);
+            Id local = static_cast<Id>(trees.size());
+            tree_map.emplace(r.tree, local);
+            trees.push_back({leaves.size(), taxa.size(), offsets.size(), positions.size(),
+                             uint32_t(t.leaves.size()), uint32_t(t.taxa.size())});
+            leaves.insert(leaves.end(), t.leaves.begin(), t.leaves.end());
+            taxa.insert(taxa.end(), t.taxa.begin(), t.taxa.end());
+            offsets.insert(offsets.end(), t.offsets.begin(), t.offsets.end());
+            positions.insert(positions.end(), t.positions.begin(), t.positions.end());
+            previous.insert(previous.end(), t.previous.begin(), t.previous.end());
+            r.tree = local;
+        } else
+            r.tree = tree->second;
+        if (r.range_count) {
+            auto begin = pool.ranges.begin() + r.range_offset;
+            r.range_offset = static_cast<uint32_t>(ranges.size());
+            ranges.insert(ranges.end(), begin, begin + r.range_count);
+        }
+        Id local = static_cast<Id>(sets.size());
+        set_map.emplace(id, local);
+        sets.push_back(r);
+        return local;
+    }
+    void append_part(const Observations &obs, size_t id) {
+        const auto &p = obs.partitions.at(id);
+        parts.push_back({children.size(), p.children, p.frequency});
+        for (uint32_t j = 0; j < p.children; ++j)
+            children.push_back(append_set(obs.sets, obs.child_sets[p.offset + j]));
+    }
+    size_t extra_part_bytes(const Observations &obs, size_t id) const {
+        const auto &p = obs.partitions.at(id);
+        size_t size = sizeof(GPart) + p.children * sizeof(Id);
+        // This may count a repeated tree twice, intentionally conservative.
+        for (uint32_t j = 0; j < p.children; ++j)
+            size += extra_set_bytes(obs.sets, obs.child_sets[p.offset + j]);
+        return size;
+    }
+};
+struct DeviceIndexed {
+    DeviceArray<GIndexedTree> trees;
+    DeviceArray<Id> leaves, taxa, offsets, positions, previous, children;
+    DeviceArray<IndexedRange> sets;
+    DeviceArray<RangeSpan> ranges;
+    DeviceArray<GPart> parts;
+    size_t bytes() const {
+        return trees.bytes() + leaves.bytes() + taxa.bytes() + offsets.bytes() +
+               positions.bytes() + previous.bytes() + children.bytes() + sets.bytes() +
+               ranges.bytes() + parts.bytes();
+    }
+    void release() {
+        trees.release();
+        leaves.release();
+        taxa.release();
+        offsets.release();
+        positions.release();
+        previous.release();
+        children.release();
+        sets.release();
+        ranges.release();
+        parts.release();
+    }
+    void upload(const PackedIndexed &p) {
+        trees.upload(p.trees);
+        leaves.upload(p.leaves);
+        taxa.upload(p.taxa);
+        offsets.upload(p.offsets);
+        positions.upload(p.positions);
+        previous.upload(p.previous);
+        sets.upload(p.sets);
+        ranges.upload(p.ranges);
+        children.upload(p.children);
+        parts.upload(p.parts);
+    }
+    IndexedView view() const {
+        return {trees.data(), leaves.data(), taxa.data(), offsets.data(), positions.data(), previous.data(),
+                sets.data(), ranges.data()};
+    }
+};
+__device__ uint32_t index_lower_bound(const Id *values, uint32_t lo, uint32_t hi, Id key) {
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (values[mid] < key)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+__device__ uint32_t indexed_row(const IndexedView &v, GIndexedTree t, Id taxon) {
+    uint32_t row = index_lower_bound(v.taxa + t.taxa, 0, t.taxon_count, taxon);
+    return row < t.taxon_count && v.taxa[t.taxa + row] == taxon ? row : none;
+}
+// First occurrence of taxon in the selected interval union (or its outside
+// leaf ranges for a complement). A copy in another interval never counts twice.
+__device__ uint32_t indexed_first(const IndexedView &v, IndexedRange r, Id taxon) {
+    GIndexedTree t = v.trees[r.tree];
+    uint32_t row = indexed_row(v, t, taxon);
+    if (row == none)
+        return none;
+    uint32_t begin = v.offsets[t.offsets + row], end = v.offsets[t.offsets + row + 1];
+    const Id *pos = v.positions + t.positions;
+    if (!r.range_count && !r.complement) {
+        uint32_t found = index_lower_bound(pos, begin, end, r.lo);
+        return found < end && pos[found] < r.hi ? pos[found] : none;
+    }
+    uint32_t count = r.range_count ? r.range_count : 1, cursor = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        RangeSpan s = r.range_count ? v.ranges[r.range_offset + i] : RangeSpan{r.lo, r.hi};
+        uint32_t lo = r.complement ? cursor : s.lo, hi = r.complement ? s.lo : s.hi;
+        uint32_t found = index_lower_bound(pos, begin, end, lo);
+        if (found < end && pos[found] < hi)
+            return pos[found];
+        cursor = s.hi;
+    }
+    if (r.complement) {
+        uint32_t found = index_lower_bound(pos, begin, end, cursor);
+        if (found < end)
+            return pos[found];
+    }
+    return none;
+}
+__device__ uint32_t indexed_occurrences(const IndexedView &v, IndexedRange r) {
+    uint32_t length = 0;
+    if (!r.range_count)
+        length = r.hi - r.lo;
+    else
+        for (uint32_t i = 0; i < r.range_count; ++i) {
+            RangeSpan s = v.ranges[r.range_offset + i];
+            length += s.hi - s.lo;
+        }
+    return r.complement ? v.trees[r.tree].leaf_count - length : length;
+}
+__device__ uint32_t indexed_scan_span(const IndexedView &a, IndexedRange x, RangeSpan span,
+                                       const IndexedView &b, IndexedRange y) {
+    GIndexedTree t = a.trees[x.tree];
+    uint32_t count = 0;
+    for (uint32_t pos = span.lo; pos < span.hi; ++pos) {
+        Id taxon = a.leaves[t.leaves + pos];
+        // For a scalar interval, previous-copy position is exactly the first
+        // lower_bound test in Java, precomputed once instead of repeated here.
+        Id previous = a.previous[t.leaves + pos];
+        bool first = !x.range_count && !x.complement
+                         ? previous == none || previous < x.lo
+                         : indexed_first(a, x, taxon) == pos;
+        if (first && indexed_first(b, y, taxon) != none)
+            ++count;
+    }
+    return count;
+}
+__device__ uint32_t indexed_scan(const IndexedView &a, IndexedRange x, const IndexedView &b,
+                                 IndexedRange y) {
+    if (!x.range_count && !x.complement)
+        return indexed_scan_span(a, x, {x.lo, x.hi}, b, y);
+    uint32_t result = 0, cursor = 0, count = x.range_count ? x.range_count : 1;
+    for (uint32_t i = 0; i < count; ++i) {
+        RangeSpan span = x.range_count ? a.ranges[x.range_offset + i] : RangeSpan{x.lo, x.hi};
+        result += indexed_scan_span(a, x, x.complement ? RangeSpan{cursor, span.lo} : span, b, y);
+        cursor = span.hi;
+    }
+    if (x.complement)
+        result += indexed_scan_span(a, x, {cursor, a.trees[x.tree].leaf_count}, b, y);
+    return result;
+}
+__device__ uint32_t indexed_intersection(const IndexedView &a, Id x, const IndexedView &b,
+                                         Id y) {
+    IndexedRange left = a.sets[x], right = b.sets[y];
+    return indexed_occurrences(a, left) <= indexed_occurrences(b, right)
+               ? indexed_scan(a, left, b, right)
+               : indexed_scan(b, right, a, left);
+}
+template <bool Wide>
+__global__ void indexed_weight_kernel(IndexedView candidate, const Id *sides, size_t split_count,
+                                      IndexedView observed, const Id *children, const GPart *parts,
+                                      size_t part_count, typename Arithmetic<Wide>::Acc *output) {
+    using Op = Arithmetic<Wide>;
+    using Acc = typename Op::Acc;
+    __shared__ Acc sums[block_size];
+    size_t split = blockIdx.x;
+    if (split >= split_count)
+        return;
+    Id a = sides[2 * split], b = sides[2 * split + 1];
+    Acc sum = Op::zero();
+    for (size_t i = threadIdx.x; i < part_count; i += blockDim.x) {
+        GPart p = parts[i];
+        Acc value = Op::zero();
+        if (p.children == 2) {
+            Id c0 = children[p.offset], c1 = children[p.offset + 1];
+            U64 a0 = indexed_intersection(candidate, a, observed, c0);
+            U64 a1 = indexed_intersection(candidate, a, observed, c1);
+            U64 b0 = indexed_intersection(candidate, b, observed, c0);
+            U64 b1 = indexed_intersection(candidate, b, observed, c1);
+            if (a0 && b1)
+                value = Op::add(value, Op::triple(a0, b1, a0 + b1 - 2));
+            if (a1 && b0)
+                value = Op::add(value, Op::triple(a1, b0, a1 + b0 - 2));
+        } else {
+            U64 sa = 0, sb = 0;
+            for (uint32_t j = 0; j < p.children; ++j) {
+                Id set = children[p.offset + j];
+                sa += indexed_intersection(candidate, a, observed, set);
+                sb += indexed_intersection(candidate, b, observed, set);
+            }
+            for (uint32_t j = 0; j < p.children; ++j) {
+                Id set = children[p.offset + j];
+                U64 ai = indexed_intersection(candidate, a, observed, set);
+                U64 bi = indexed_intersection(candidate, b, observed, set);
+                if (ai >= 2 && sb > bi)
+                    value = Op::add(value, Op::triple(ai, ai - 1, sb - bi));
+                if (bi >= 2 && sa > ai)
+                    value = Op::add(value, Op::triple(bi, bi - 1, sa - ai));
+            }
+        }
+        sum = Op::add(sum, Op::scale(value, p.frequency));
+    }
+    sums[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned stride = blockDim.x / 2; stride; stride >>= 1) {
+        if (threadIdx.x < stride)
+            sums[threadIdx.x] = Op::add(sums[threadIdx.x], sums[threadIdx.x + stride]);
+        __syncthreads();
+    }
+    if (!threadIdx.x)
+        output[split] = sums[0];
+}
+std::vector<Score> indexed_cuda_weights(const CandidateSpace &space, const Observations &obs,
+                                       const std::vector<Id> &ids, const Config &cfg) {
+    std::vector<Score> result(ids.size());
+    if (ids.empty() || obs.partitions.empty())
+        return result;
+    if (!space.sets.indexed() || !obs.sets.indexed())
+        throw std::invalid_argument("I2 CUDA weights require indexed candidates and observations");
+    Score bound = maximum_two_score(obs, space.taxa);
+    bool wide = bound > Score(LLONG_MAX) || cfg.score_type == "int128" ||
+                cfg.score_type == "i128" || cfg.score_type == "exact";
+    const size_t available = budget(cfg), static_limit = available / 2;
+    DeviceIndexed observation_device, candidate_device;
+    DeviceArray<Id> sides_device;
+    DeviceArray<U128> scores128;
+    DeviceArray<U64> scores64;
+    std::vector<U128> host128;
+    std::vector<U64> host64;
+    size_t observation_begin = 0, stages = 0, completed = 0;
+    auto last = std::chrono::steady_clock::now();
+    while (observation_begin < obs.partitions.size()) {
+        PackedIndexed observations;
+        size_t end = observation_begin;
+        while (end < obs.partitions.size()) {
+            size_t extra = observations.extra_part_bytes(obs, end);
+            if (extra > static_limit)
+                throw std::runtime_error("one I2 observation forest exceeds CUDA staging budget");
+            if (!observations.parts.empty() && observations.bytes() + extra > static_limit)
+                break;
+            observations.append_part(obs, end++);
+        }
+        candidate_device.release();
+        observation_device.release();
+        observation_device.upload(observations);
+        ++stages;
+        // Device forest ownership is call-local; host staging buffers are not
+        // retained beside the next stage after upload.
+        const size_t part_count = observations.parts.size();
+        observations = PackedIndexed();
+        const size_t free = budget(cfg) + candidate_device.bytes() + sides_device.bytes() +
+                            scores128.bytes() + scores64.bytes();
+        const size_t minimum = 2 * sizeof(Id) + 2 * sizeof(IndexedRange) + sizeof(U128);
+        size_t max_batch = choose_split_batch(ids.size(), minimum, free,
+                                             observation_device.bytes(), cfg);
+        for (size_t begin = 0; begin < ids.size();) {
+            PackedIndexed candidates;
+            std::vector<Id> sides;
+            size_t end_split = begin;
+            while (end_split < ids.size() && end_split - begin < max_batch) {
+                const auto &s = space.splits.at(ids[end_split]);
+                size_t extra = candidates.extra_set_bytes(space.sets, s.left) +
+                               candidates.extra_set_bytes(space.sets, s.right) + 2 * sizeof(Id) +
+                               (wide ? sizeof(U128) : sizeof(U64));
+                size_t used = candidates.bytes() + sides.size() * sizeof(Id) +
+                              (end_split - begin) * (wide ? sizeof(U128) : sizeof(U64));
+                if (extra > free)
+                    throw std::runtime_error("one I2 candidate forest exceeds CUDA staging budget");
+                if (end_split > begin && used + extra > free)
+                    break;
+                sides.push_back(candidates.append_set(space.sets, s.left));
+                sides.push_back(candidates.append_set(space.sets, s.right));
+                ++end_split;
+            }
+            size_t count = end_split - begin;
+            if (count < max_batch && end_split < ids.size() &&
+                (cfg.no_gpu_batch || cfg.gpu_batch_size > 0 || cfg.gpu_batches > 0))
+                throw std::runtime_error("explicit I2 candidate batch exceeds CUDA staging budget");
+            // A different tuple batch can change the balance between leaf
+            // arrays, sparse rows and set descriptors. Do not retain the
+            // per-array maxima of previous forests beyond the joint budget.
+            candidate_device.release();
+            candidate_device.upload(candidates);
+            sides_device.upload(sides);
+            if (wide) {
+                scores128.reserve(count);
+                indexed_weight_kernel<true><<<static_cast<unsigned>(count), block_size>>>(
+                    candidate_device.view(), sides_device.data(), count, observation_device.view(),
+                    observation_device.children.data(), observation_device.parts.data(), part_count,
+                    scores128.data());
+                check(cudaGetLastError(), "launch I2 exact 128-bit weights");
+                host128.resize(count);
+                scores128.download(host128.data(), count);
+                for (size_t i = 0; i < count; ++i)
+                    result[begin + i] += (Score(host128[i].hi) << 64) | host128[i].lo;
+            } else {
+                scores64.reserve(count);
+                indexed_weight_kernel<false><<<static_cast<unsigned>(count), block_size>>>(
+                    candidate_device.view(), sides_device.data(), count, observation_device.view(),
+                    observation_device.children.data(), observation_device.parts.data(), part_count,
+                    scores64.data());
+                check(cudaGetLastError(), "launch I2 exact 64-bit weights");
+                host64.resize(count);
+                scores64.download(host64.data(), count);
+                for (size_t i = 0; i < count; ++i)
+                    result[begin + i] += host64[i];
+            }
+            begin = end_split;
+            completed += count;
+            auto now = std::chrono::steady_clock::now();
+            if (cfg.gpu_progress > 0 &&
+                std::chrono::duration<double>(now - last).count() >= cfg.gpu_progress) {
+                log(cfg, "CUDA I2 weight progress " + std::to_string(completed) +
+                             " split-stages completed");
+                last = now;
+            }
+        }
+        observation_begin = end;
+    }
+    for (auto &score : result) {
+        if (score & 1)
+            throw std::runtime_error("nonintegral doubled I2 CUDA triplet weight");
+        score >>= 1;
+    }
+    log(cfg, "CUDA I2 indexed/binary-search triplet weights: " + std::to_string(ids.size()) +
+                 " splits, " + std::to_string(obs.partitions.size()) + " partitions, " +
+                 (wide ? "128-bit" : "64-bit") + ", " + std::to_string(stages) +
+                 " observation stage(s)");
+    return result;
+}
+
 // Leaf-only pair queries use an Euler RMQ. The low 32 bits carry subtree size;
 // the high 32 bits carry depth, making unsigned minimum return the LCA size.
 struct SimTree {
@@ -565,6 +973,8 @@ bool cuda_available(std::string *reason) {
 
 std::vector<Score> cuda_weights(const CandidateSpace &space, const Observations &obs,
                                 const std::vector<Id> &ids, const Config &cfg) {
+    if (space.sets.indexed() || obs.sets.indexed())
+        return indexed_cuda_weights(space, obs, ids, cfg);
     std::vector<Score> result(ids.size(), 0);
     if (ids.empty() || obs.partitions.empty())
         return result;
@@ -733,6 +1143,204 @@ bool cuda_triplet_matrix(const std::vector<Tree> &trees, size_t n, const Config 
 }
 
 namespace {
+// I2's focus cache contains one byte per (observed set, selected species), not
+// one global species bitset per set. The source index stays in range/CSR form.
+__global__ void indexed_select_kernel(IndexedView v, size_t sets, const Id *selected,
+                                      uint32_t m, uint8_t *membership) {
+    size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (at < sets * m)
+        membership[at] = indexed_first(v, v.sets[at / m], selected[at % m]) != none;
+}
+__global__ void indexed_focus_kernel(IndexedView v, const Id *children, const GPart *parts,
+                                     size_t count, const uint8_t *membership,
+                                     const Id *selected, uint32_t m, Id x, U64 *output) {
+    size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (at >= count)
+        return;
+    GPart p = parts[at];
+    for (uint32_t side = 0; side < p.children; ++side) {
+        Id xs = children[p.offset + side];
+        if (indexed_first(v, v.sets[xs], x) == none)
+            continue;
+        const uint8_t *inside = membership + size_t(xs) * m;
+        for (uint32_t out = 0; out < p.children; ++out) {
+            if (out == side)
+                continue;
+            const uint8_t *outside = membership + size_t(children[p.offset + out]) * m;
+            for (uint32_t a = 0; a < m; ++a) {
+                if (!outside[a])
+                    continue;
+                for (uint32_t b = a + 1; b < m; ++b)
+                    if (outside[b]) {
+                        size_t cell = selected[a] < selected[b] ? size_t(a) * m + b
+                                                               : size_t(b) * m + a;
+                        atomicAdd(output + cell, U64(p.frequency));
+                    }
+                for (uint32_t b = 0; b < m; ++b)
+                    if (a != b && inside[b])
+                        atomicAdd(output + size_t(m) * m + size_t(a) * m + b, U64(p.frequency));
+            }
+        }
+    }
+}
+class IndexedCudaFocus final : public CudaFocus {
+    const Observations &observations_;
+    size_t n_;
+    Config config_;
+    DeviceIndexed device_;
+    DeviceArray<Id> selected_ids_;
+    DeviceArray<uint8_t> membership_;
+    DeviceArray<U64> output_;
+    std::vector<Id> selected_cache_;
+    std::vector<U64> host_;
+    bool resident_ = false;
+    size_t resident_sets_ = 0;
+    size_t capacity_ = 0;
+    std::mutex mutex_;
+    void prepare_selected(const std::vector<Id> &selected, size_t count) {
+        selected_ids_.upload(selected);
+        size_t total = multiply_size(count, selected.size());
+        membership_.reserve(total);
+        if (total) {
+            size_t blocks = (total + block_size - 1) / block_size;
+            if (blocks > UINT32_MAX)
+                throw std::length_error("I2 selected-species cache exceeds CUDA launch range");
+            indexed_select_kernel<<<static_cast<unsigned>(blocks), block_size>>>(
+                device_.view(), count, selected_ids_.data(), selected.size(), membership_.data());
+            check(cudaGetLastError(), "prepare I2 selected species membership");
+        }
+    }
+    void launch(size_t count, Id x, uint32_t m) {
+        if (!count)
+            return;
+        indexed_focus_kernel<<<static_cast<unsigned>((count + block_size - 1) / block_size),
+                               block_size>>>(device_.view(), device_.children.data(),
+                                             device_.parts.data(), count, membership_.data(),
+                                             selected_ids_.data(), m, x, output_.data());
+        check(cudaGetLastError(), "launch I2 focused triplet support");
+    }
+
+  public:
+    IndexedCudaFocus(const Observations &o, size_t n, const Config &cfg)
+        : observations_(o), n_(n), config_(cfg) {
+        // Packing is bounded even on large forests. Only a small enough entire
+        // source forest becomes resident; otherwise each query stages the
+        // relevant original partitions, without converting their set tuples.
+        capacity_ = budget(cfg, cfg.gpu_treewalk_cap_mb);
+        size_t limit = capacity_ / 3;
+        PackedIndexed p;
+        for (size_t i = 0; i < o.partitions.size(); ++i) {
+            size_t extra = p.extra_part_bytes(o, i);
+            if (p.bytes() + extra > limit)
+                return;
+            p.append_part(o, i);
+        }
+        resident_sets_ = p.sets.size();
+        device_.upload(p);
+        resident_ = true;
+    }
+    Focus focus(Id x, const std::vector<Id> &selected) override {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (x >= n_)
+            throw std::out_of_range("focused taxon outside registry");
+        Focus answer;
+        answer.n = n_;
+        answer.selected = selected;
+        size_t m = selected.size(), cells = multiply_size(m, m);
+        answer.pair.resize(cells);
+        answer.sister.resize(cells);
+        if (!m)
+            return answer;
+        std::vector<uint8_t> seen(n_);
+        for (Id id : selected) {
+            if (id >= n_ || id == x || seen[id])
+                throw std::invalid_argument("invalid or repeated selected focus species");
+            seen[id] = 1;
+        }
+        size_t allowed = std::min(capacity_, budget(config_) + output_.bytes() +
+                                               membership_.bytes() + selected_ids_.bytes() +
+                                               device_.bytes());
+        size_t output_bytes = multiply_size(cells, 2 * sizeof(U64));
+        if (output_bytes > allowed / 2)
+            throw std::runtime_error("I2 focused support exceeds CUDA memory cap");
+        // Drop superseded capacity before allocating the replacement output.
+        // Otherwise a large old selected cache can briefly coexist with a
+        // larger new output even though either query fits the combined quota.
+        if (!resident_) {
+            device_.release();
+            membership_.release();
+            selected_ids_.release();
+        } else if (selected_cache_ != selected) {
+            membership_.release();
+            selected_ids_.release();
+        }
+        if (output_.bytes() != output_bytes)
+            output_.release();
+        output_.clear(2 * cells);
+        size_t selected_bytes = multiply_size(m, sizeof(Id));
+        if (resident_ && device_.bytes() + output_bytes + selected_bytes +
+                             multiply_size(resident_sets_, m) <= allowed) {
+            if (selected_cache_ != selected) {
+                prepare_selected(selected, resident_sets_);
+                selected_cache_ = selected;
+            }
+            launch(observations_.partitions.size(), x, m);
+        } else {
+            // Once a resident index is replaced by a stage, never reuse its
+            // old cache metadata on a later query.
+            resident_ = false;
+            selected_cache_.clear();
+            device_.release();
+            membership_.release();
+            selected_ids_.release();
+            if (output_bytes + selected_bytes >= allowed)
+                throw std::runtime_error("I2 focused output exceeds available CUDA cap");
+            size_t stage_limit = (allowed - output_bytes - selected_bytes) * 2 / 3;
+            PackedIndexed p;
+            auto consume = [&] {
+                if (p.parts.empty())
+                    return;
+                // A later stage can have a different forest/cache balance.
+                // Releasing the prior stage avoids retaining maxima of every
+                // separate device array beyond the combined memory quota.
+                device_.release();
+                membership_.release();
+                device_.upload(p);
+                prepare_selected(selected, p.sets.size());
+                launch(p.parts.size(), x, m);
+                // Kernel reads the uploaded device data; host storage can be
+                // discarded before the next upload synchronizes that stream.
+                p = PackedIndexed();
+            };
+            for (size_t i = 0; i < observations_.partitions.size(); ++i) {
+                const auto &part = observations_.partitions[i];
+                bool relevant = false;
+                for (uint32_t j = 0; j < part.children && !relevant; ++j)
+                    relevant = observations_.sets.contains(
+                        observations_.child_sets[part.offset + j], x);
+                if (!relevant)
+                    continue;
+                size_t extra = p.extra_part_bytes(observations_, i) +
+                               part.children * m * sizeof(uint8_t);
+                if (extra > stage_limit)
+                    throw std::runtime_error("one I2 focused partition exceeds staging cap");
+                if (!p.parts.empty() && p.bytes() + p.sets.size() * m + extra > stage_limit) {
+                    consume();
+                    extra = p.extra_part_bytes(observations_, i) + part.children * m;
+                    if (extra > stage_limit)
+                        throw std::runtime_error("one I2 focused partition exceeds staging cap");
+                }
+                p.append_part(observations_, i);
+            }
+            consume();
+        }
+        host_.resize(cells * 2);
+        output_.download(host_.data(), host_.size());
+        std::copy_n(host_.data(), cells, answer.pair.data());
+        std::copy_n(host_.data() + cells, cells, answer.sister.data());
+        return answer;
+    }
+};
 class CudaFocusImpl final : public CudaFocus {
     const Observations &observations_;
     size_t n_;
@@ -876,6 +1484,8 @@ std::unique_ptr<CudaFocus> make_cuda_focus(const Observations &obs, size_t n, co
     if (!cuda_available())
         return nullptr;
     maximum_two_score(obs, n);
+    if (obs.sets.indexed())
+        return std::make_unique<IndexedCudaFocus>(obs, n, cfg);
     return std::make_unique<CudaFocusImpl>(obs, n, cfg);
 }
 
@@ -888,6 +1498,208 @@ struct CrossHash {
 struct CrossResult {
     Id parent, left, right;
 };
+struct IndexedCrossFingerprint {
+    U64 sums[2], xors[2];
+    uint32_t count;
+};
+__global__ void indexed_cross_kernel(IndexedView sets, const IndexedCrossFingerprint *fp,
+                                     const CrossHash *hashes, size_t hash_count,
+                                     const Id *parents, size_t parent_begin, size_t parent_count,
+                                     const Id *sides, size_t side_begin, size_t side_end,
+                                     CrossResult *result, size_t capacity, U64 *emitted) {
+    size_t pi = blockIdx.x;
+    if (pi >= parent_count)
+        return;
+    Id parent = parents[parent_begin + pi];
+    IndexedCrossFingerprint a = fp[parent];
+    for (size_t k = side_begin + threadIdx.x; k < side_end; k += blockDim.x) {
+        Id left = sides[k];
+        IndexedCrossFingerprint b = fp[left];
+        if (b.count > a.count / 2)
+            break;
+        uint32_t residual_count = a.count - b.count;
+        U64 target = a.sums[0] - b.sums[0];
+        size_t lo = 0, hi = hash_count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (hashes[mid].sum < target)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        // Hash discovery precedes all occurrence-vector work. Most parent /
+        // left pairs have no residual key and never scan an indexed range.
+        bool left_checked = false, left_contained = false;
+        for (size_t j = lo; j < hash_count && hashes[j].sum == target; ++j) {
+            Id right = hashes[j].id;
+            IndexedCrossFingerprint r = fp[right];
+            if (r.count != residual_count || r.sums[1] != a.sums[1] - b.sums[1] ||
+                r.xors[0] != (a.xors[0] ^ b.xors[0]) ||
+                r.xors[1] != (a.xors[1] ^ b.xors[1]))
+                continue;
+            if (!left_checked) {
+                left_contained = indexed_intersection(sets, left, sets, parent) == b.count;
+                left_checked = true;
+            }
+            if (!left_contained)
+                break;
+            if (indexed_intersection(sets, right, sets, parent) != r.count ||
+                indexed_intersection(sets, right, sets, left) != 0)
+                continue;
+            // |left|+|right|=|parent| plus these exact subset/disjoint checks
+            // proves right = parent\\left, even under adversarial hash collisions.
+            U64 slot = atomicAdd(emitted, 1ULL);
+            if (slot < capacity)
+                result[slot] = {parent, left, right};
+            // At most one emitted result per parent/left pair. The host checks
+            // the counter as well as the proven tile bound before reading it.
+            break;
+        }
+    }
+}
+size_t indexed_cross_static_bytes(const PackedIndexed &p, size_t fingerprints,
+                                  size_t parents, size_t sides, size_t hashes) {
+    size_t bytes = p.bytes();
+    auto add = [&](size_t count, size_t element) {
+        size_t extra = multiply_size(count, element);
+        if (extra > std::numeric_limits<size_t>::max() - bytes)
+            throw std::length_error("CUDA indexed cross-tree static index size overflow");
+        bytes += extra;
+    };
+    add(fingerprints, sizeof(IndexedCrossFingerprint));
+    add(parents, sizeof(Id));
+    add(sides, sizeof(Id));
+    add(hashes, sizeof(CrossHash));
+    add(1, sizeof(U64));
+    return bytes;
+}
+std::vector<Split> indexed_cuda_cross_candidates(const CandidateSpace &space, const Config &cfg) {
+    std::string reason;
+    if (!cuda_available(&reason))
+        throw std::runtime_error(reason);
+    PackedIndexed packed;
+    std::vector<IndexedCrossFingerprint> fingerprints;
+    std::vector<Id> canonical, parents, sides;
+    std::vector<CrossHash> hashes;
+    auto append = [&](Id global) {
+        Id local = packed.append_set(space.sets, global);
+        if (local == fingerprints.size()) {
+            const auto &fp = space.sets.fingerprints.at(global);
+            fingerprints.push_back({{fp.sums[0], fp.sums[1]}, {fp.xors[0], fp.xors[1]},
+                                    space.sets.count(global)});
+            canonical.push_back(global);
+        }
+        return local;
+    };
+    for (Id i = 0; i < space.eligible.size(); ++i)
+        if (space.eligible[i]) {
+            Id local = append(i);
+            parents.push_back(local);
+            const auto &fp = fingerprints[local];
+            if (fp.count) {
+                sides.push_back(local);
+                hashes.push_back({fp.sums[0], local, fp.count});
+            }
+        }
+    if (sides.empty()) {
+        log(cfg, "CUDA I2 indexed cross-tree construction: 0 candidate transitions (no eligible sides)");
+        return {};
+    }
+    parents.push_back(append(space.root));
+    std::sort(sides.begin(), sides.end(), [&](Id a, Id b) {
+        return fingerprints[a].count != fingerprints[b].count
+                   ? fingerprints[a].count < fingerprints[b].count
+                   : canonical[a] < canonical[b];
+    });
+    std::sort(hashes.begin(), hashes.end(), [&](const auto &a, const auto &b) {
+        return a.sum != b.sum ? a.sum < b.sum : canonical[a.id] < canonical[b.id];
+    });
+    size_t available = budget(cfg);
+    size_t static_bytes = indexed_cross_static_bytes(packed, fingerprints.size(), parents.size(),
+                                                    sides.size(), hashes.size());
+    // As with I1 and the Java GPU search, canonical keys stay resident. I2 also
+    // retains a shared sparse occurrence index for exact positive-hit checking.
+    // The output, unlike the full transition collection, is always bounded.
+    if (static_bytes > available * 3 / 4)
+        throw std::runtime_error("I2 cross-tree static indexed forest exceeds CUDA memory budget");
+    if (cfg.gpu_dp_cap < 1)
+        throw std::invalid_argument("I2 cross-tree output capacity must be positive");
+    size_t capacity = std::min<size_t>(static_cast<size_t>(cfg.gpu_dp_cap),
+                                     (available - static_bytes) / sizeof(CrossResult) / 2);
+    if (!capacity)
+        throw std::runtime_error("I2 cross-tree CUDA budget cannot hold one output transition");
+    const size_t parent_batch = std::min<size_t>(64, capacity);
+    const size_t side_batch = std::max<size_t>(1, std::min<size_t>(8192, capacity / parent_batch));
+    const size_t tile_capacity = multiply_size(parent_batch, side_batch);
+    if (tile_capacity > capacity)
+        throw std::logic_error("I2 cross-tree output tile exceeds its declared capacity");
+    DeviceIndexed device;
+    DeviceArray<IndexedCrossFingerprint> df;
+    DeviceArray<CrossHash> dh;
+    DeviceArray<Id> dp, ds;
+    DeviceArray<CrossResult> output;
+    DeviceArray<U64> counter;
+    device.upload(packed);
+    df.upload(fingerprints);
+    dh.upload(hashes);
+    dp.upload(parents);
+    ds.upload(sides);
+    output.reserve(tile_capacity);
+    counter.reserve(1);
+    // The host packing forest is not kept alongside the final transition list.
+    packed = PackedIndexed();
+    std::vector<CrossResult> host(tile_capacity);
+    std::vector<Split> result;
+    auto started = std::chrono::steady_clock::now();
+    double last = 0;
+    int progress_steps = 0;
+    for (size_t pb = 0; pb < parents.size(); pb += parent_batch) {
+        size_t pc = std::min(parent_batch, parents.size() - pb);
+        for (size_t sb = 0; sb < sides.size(); sb += side_batch) {
+            size_t se = sb + std::min(side_batch, sides.size() - sb);
+            counter.clear(1);
+            indexed_cross_kernel<<<static_cast<unsigned>(pc), block_size>>>(
+                device.view(), df.data(), dh.data(), hashes.size(), dp.data(), pb, pc, ds.data(),
+                sb, se, output.data(), tile_capacity, counter.data());
+            check(cudaGetLastError(), "launch I2 indexed cross-tree candidates");
+            U64 found = 0;
+            counter.download(&found, 1);
+            size_t pair_bound = multiply_size(pc, se - sb);
+            if (found > pair_bound || found > host.size())
+                throw std::runtime_error("I2 cross-tree append exceeded proven output tile bound");
+            output.download(host.data(), static_cast<size_t>(found));
+            if (found > result.max_size() - result.size())
+                throw std::length_error("I2 cross-tree host transition collection overflow");
+            for (size_t j = 0; j < found; ++j)
+                result.push_back({canonical.at(host[j].parent), canonical.at(host[j].left),
+                                  canonical.at(host[j].right)});
+        }
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        if (cfg.gpu_dp_progress > 0 && elapsed - last >= cfg.gpu_dp_progress &&
+            progress_steps < cfg.gpu_dp_steps) {
+            log(cfg, "CUDA I2 indexed cross-tree parents: " +
+                         std::to_string(std::min(parents.size(), pb + pc)) + "/" +
+                         std::to_string(parents.size()));
+            last = elapsed;
+            ++progress_steps;
+        }
+    }
+    std::sort(result.begin(), result.end(), [&](const Split &a, const Split &b) {
+        if (a.parent != b.parent) {
+            if (a.parent == space.root)
+                return false;
+            if (b.parent == space.root)
+                return true;
+            return a.parent < b.parent;
+        }
+        if (space.sets.count(a.left) != space.sets.count(b.left))
+            return space.sets.count(a.left) < space.sets.count(b.left);
+        return a.left < b.left;
+    });
+    log(cfg, "CUDA I2 indexed cross-tree construction: " + std::to_string(result.size()) +
+                 " candidate transitions");
+    return result;
+}
 __global__ void cross_kernel(const GSet *sets, const U64 *words, const CrossHash *hashes,
                              size_t hash_count, const Id *parents, size_t parent_begin,
                              size_t parent_count, const Id *sides, const uint32_t *counts,
@@ -952,6 +1764,8 @@ U64 cross_mix(U64 x) {
 }
 } // namespace
 std::vector<Split> cuda_cross_candidates(const CandidateSpace &space, const Config &cfg) {
+    if (space.sets.indexed())
+        return indexed_cuda_cross_candidates(space, cfg);
     std::string reason;
     if (!cuda_available(&reason))
         throw std::runtime_error(reason);

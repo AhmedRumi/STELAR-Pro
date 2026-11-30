@@ -1,8 +1,10 @@
 # STELAR-Pro C++17
 
 Separate native implementation of the three retained production search modes.
-The Java sources, Java launchers, previous temporary builds and original JNI
-sources are unchanged. CPU and CUDA inference are implemented here, not by
+The Java sources, Java launchers, frozen temporary executables and original JNI
+sources are unchanged. Temporary build recipes were adjusted only to link the
+new indexed core and forward the selector when rebuilt. CPU and CUDA inference
+are implemented here, not by
 launching Java.
 
 | C++ option | Java reference | Candidate construction |
@@ -15,6 +17,13 @@ launching Java.
 The overall CLI default remains `s1`. Java S2/S3/S5 and experimental completion
 variants were not brought into production under other names.
 
+All three modes now accept `--intersection I1|I2`, independently of search mode:
+**I2 is the default**. I2 uses Java-style subtree tuples and shared sparse
+occurrence indexes with duplicate-aware binary-search intersections. I1 keeps
+the original native interned-bitset/popcount backend. The selector also applies
+to fixed-tree scoring, s3 backbone DPs and focused placement support. The selected
+strategy is written to the log and output `.stats.json`; Java is unchanged.
+
 ## Build and run
 
 From the repository root, using GCC/Clang with C++17 and POSIX threads:
@@ -25,6 +34,8 @@ make -C cpp -j4 gpu CUDA_ARCH=sm_89
 
 cpp/bin/stelar-pro-cpp-cpu -i genes.trees -o species.tree --search-space s2 --cpu -t 28
 cpp/bin/stelar-pro-cpp -i genes.trees -o species.tree --search-space s3 --gpu-strict -t 28
+cpp/bin/stelar-pro-cpp -i genes.trees -o species.tree --search-space s2 --intersection I2 --cross-tree-splits --gpu-strict -t 28
+cpp/bin/stelar-pro-cpp -i genes.trees -o species.tree --search-space s2 --intersection I1 --gpu-strict -t 28
 ```
 
 The CUDA build defaults to `/usr/local/cuda/bin/nvcc`; set `NVCC` to override it.
@@ -74,6 +85,7 @@ Run `cpp/bin/stelar-pro-cpp --help` for the full accepted list. Principal flags:
 | Group | Options |
 |---|---|
 | Compute | `--cpu`, `--gpu`, `--auto`, `--gpu-strict`, `-t` / `--threads` |
+| Intersection/storage | `--intersection I1\|I2` (default I2); orthogonal to s1/s2/s3 |
 | Independent cross-tree override | `--cross-tree-splits`, `--no-cross-tree-splits`, `--search-mode local\|full` |
 | Exhaustive s2 | `--exhaustive`: add S1 and complete DISCO components globally; usable with or without cross-tree splits |
 | s3 | `--s3-rounds`, `--s3-seed`; old `--s6-rounds` / `--s6-seed` aliases retained |
@@ -93,8 +105,10 @@ Compatibility details that should not be mistaken for new algorithms:
 
 - `--completion-method distance` and Step-B settings remain accepted legacy
   selectors; they do not replace the selected modes' active triplet pipeline.
-- `--seeds` is retained. Native set equality checks exact species masks;
-  randomized hash collisions cannot merge different candidate sets.
+- `--seeds` is retained as a compatibility setting. Native set equality checks exact species membership;
+  hash collisions cannot merge different candidate sets. I2 builds distinct-species
+  sum/XOR fingerprints by small-to-large occurrence-bag merging and verifies
+  equality through the source indexes; I1 verifies its exact species masks.
 - Native accumulation is exact: CPU uses unsigned 128-bit scores; CUDA chooses
   safe 64-bit or two-limb 128-bit accumulation. `--large-n-score-type int128`
   forces the wide CUDA path. `double` is accepted, with an explicit notice,
@@ -107,6 +121,8 @@ Compatibility details that should not be mistaken for new algorithms:
 - Native hash/cluster/partition/DP/weight dumps use exact-set TSV schemas, not
   Java object/hash serialization. Weights are written to `<output>.weights.tsv`.
   s2 completed-tree dumps stream in component order without retaining graphs.
+  I2 keeps only the shared ordering/occurrence indexes needed by novel canonical
+  tuples; retaining a tuple does not retain its source node graph.
 - S1 distance/similarity/UPGMA diagnostics match the Java CPU text format.
   s2 diagnostics expose its DISCO triplet matrix; s3's matrix diagnostic shows
   observed DISCO evidence, **not** a global matrix used by its subset-local
@@ -129,9 +145,14 @@ Input/output aliases, hard links and derived-artifact collisions are rejected.
 - Trees are flat node arrays (28-byte nodes here), child/sibling indices and
   leaf orderings. Raw DISCO components do not allocate a global-sized position
   map or CSR index per component. Scopes are trimmed missing-species bitsets.
-- Exact species sets occupy a shared contiguous word arena with compact
-  records and open-addressed interning. Candidate transitions are 12-byte ID
-  triples with a compact deduplication table and CSR dependencies.
+- Exact species sets use open-addressed interning. I1 stores trimmed word masks
+  in a shared arena. I2 stores `(source, lo, hi, complement, distinct-count)`
+  tuples, with optional range lists and shared immutable leaf/occurrence indexes.
+  Taxon rows exist only for species observed in an exemplar, not every global
+  species. Small-to-large temporary count bags release donors as they merge.
+  Candidate transitions are 12-byte ID triples with compact deduplication and
+  CSR dependencies. There is no persistent per-clade bitset in I2; existing DISCO
+  missing-scope masks are independent of the selected scoring representation.
 - Original rooted/tagged genes alone supply scoring observations. Identical
   observed partitions retain their frequency; identical candidates score once.
 - Independent families, pair-owned matrix rows, completion batches and CPU
@@ -146,18 +167,33 @@ Input/output aliases, hard links and derived-artifact collisions are rejected.
 - Similarity uses a packed double triangle. Completion ranks currently use
   32-bit IDs (4n² bytes), not Java's narrower rank representation. This is an
   explicit remaining memory opportunity at very large n.
-- CUDA owns all buffers through RAII. Original species bitsets are shared across
-  batches; weights use one cooperative block per split with parallel partition
-  reduction. Exact partial scores are staged when observations exceed the
-  memory budget. No split-by-partition result matrix is allocated.
+- CUDA owns all buffers through RAII. I1 uploads packed species masks; I2 uploads
+  shared source orderings, sparse position rows and range descriptors, not masks.
+  Both use one cooperative block per split with parallel partition reduction and
+  exact 64/128-bit arithmetic. Weight calls stage oversized observation forests
+  and candidate inputs within memory budgets. No split-by-partition result matrix is
+  allocated. Optional cross-tree construction also runs on CUDA in GPU mode
+  for both I1 and I2, including s3 backbone calls. I2 uses size-binned residual
+  sum/XOR hash lookup followed by exact indexed subset/disjoint checks, without
+  bitset conversion. Its GPU output tiles obey the configured cap even when it
+  holds only one transition; sorted host merging preserves CPU insertion order.
+  Explicit CPU mode uses the indexed CPU constructor. GPU errors fall back only
+  in non-strict mode; `--gpu-strict` reports the failure instead.
+  Cross-tree canonical keys and their shared indexed forest must fit the checked
+  resident-device budget; the full transition output is never allocated on GPU.
 - Focused s3 support uses selected-backbone slices, resident or bounded staged
-  observations, and reused scratch. No n³ triplet tensor is allocated. CUDA
-  cross-tree lookup confirms exact subset/residual masks after hash filtering.
+  observations, and reused scratch. I2 caches byte membership only for selected
+  backbone species, not global per-clade masks. No n³ triplet tensor is allocated.
+  I1 CUDA cross-tree lookup confirms exact subset/residual masks;
+  I2 verifies the same set relation through occurrence indexes.
   CUDA allocations, launches and copies are checked; buffers are released by
   their owning operation/state destructor.
 
-Weight complexity still depends on candidate count, observed partitions and
-bitset width. Removing JNI alone cannot guarantee a speedup on every dataset.
+Weight complexity still depends on candidate count and observed partitions.
+I1 additionally scans bitset word widths; I2 scans the smaller occurrence range
+and searches the other set's species-position rows, suppressing repeated copies.
+I2 is a representation/algorithm choice, not a promise to beat I1 on every input.
+Removing JNI alone cannot guarantee a speedup on every dataset.
 See [VALIDATION.md](VALIDATION.md) for measured evidence and current limits.
 
 ## Tests
@@ -167,6 +203,11 @@ make -C cpp -j4 test
 make -C cpp -j4 test-gpu CUDA_ARCH=sm_89
 python3 cpp/test/parity.py --native cpp/bin/stelar-pro-cpp-cpu \
   --gpu cpp/bin/stelar-pro-cpp --output cpp/validation/cli
+# Also exercise the unchanged Java reference's actual GPU paths:
+python3 cpp/test/parity.py --native cpp/bin/stelar-pro-cpp-cpu \
+  --gpu cpp/bin/stelar-pro-cpp --java-gpu --output cpp/validation/java-gpu
+python3 cpp/test/check_intersection_cli.py --native cpp/bin/stelar-pro-cpp-cpu \
+  --gpu cpp/bin/stelar-pro-cpp --output cpp/validation/intersections
 python3 cpp/test/check_cli_utilities.py --native cpp/bin/stelar-pro-cpp \
   --java-classes cpp/validation/cli/java-classes --work cpp/validation/utilities --gpu
 python3 cpp/test/check_s6_reference.py --native cpp/bin/stelar-pro-cpp \
@@ -177,3 +218,7 @@ Java comparison helpers compile into test output directories, never over the
 production Java build. Test fixtures, commands, logs and JSON results are
 retained by the integration harnesses. Executables and generated validation
 artifacts are local build products and excluded from Git.
+
+The latest [I2 validation record](VALIDATION.md#i2-default-validation-2026-11-30)
+separates indexed-backend correctness checks from historical I1 performance
+measurements. I2 is not claimed to be faster than I1 on every dataset.

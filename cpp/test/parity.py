@@ -4,6 +4,7 @@
 Run from anywhere:
   python3 cpp/test/parity.py --native /path/to/stelar-pro-cpp --output /tmp/parity
 Add --gpu /path/to/stelar-pro-cpp to replay every accepted inference on CUDA.
+Add --java-gpu to run the Java inference reference on CUDA as well.
 All input fixtures, commands, outputs and logs are retained in --output.
 """
 import argparse
@@ -84,7 +85,8 @@ def evaluate(args):
         raise RuntimeError("fresh Java reference compilation failed: " + compile_log)
     binary = args.native.resolve()
     backend = ROOT / "ASTER-Linux/bin/astral-pro3"
-    java = ["java", f"-Dstelarpro.home={ROOT}", "-cp", classes, "stelarx.Main"]
+    java = ["java", f"-Dstelarpro.home={ROOT}", f"-Djava.library.path={ROOT / 'native'}",
+            "-cp", classes, "stelarx.Main"]
     standard = ["--threads", "4", "--astral-pro-executable", backend]
     source = output / "inputs"
     source.mkdir(exist_ok=True)
@@ -133,10 +135,12 @@ def evaluate(args):
         inp = source / f"{fixture}.trees"
         java_tree = path / "java.tree"
         java_clusters = path / "java.clusters"
-        cmd = java + ["-i", inp, "-o", java_tree, "--cpu", "--search-space", java_mode,
+        cmd = java + ["-i", inp, "-o", java_tree,
+                      "--gpu-strict" if args.java_gpu else "--cpu", "--search-space", java_mode,
                       "--dump-clusters", java_clusters] + standard + extra
         java_code, java_log, java_time = invoke(cmd, path / "java.log")
-        record = {"case": name, "java_seconds": java_time, "results": {}}
+        record = {"case": name, "java_seconds": java_time,
+                  "java_compute": "gpu" if args.java_gpu else "cpu", "results": {}}
         for label, executable, compute in [("cpu", binary, "--cpu")] + (
                 [("gpu", args.gpu.resolve(), "--gpu-strict")] if args.gpu else []):
             native_tree = path / f"{label}.tree"
@@ -147,6 +151,11 @@ def evaluate(args):
             try:
                 if java_code or code:
                     raise AssertionError(f"exit Java={java_code}, native={code}")
+                if args.java_gpu and name in ("cross-tree", "cross-exhaustive", "cross-alias"):
+                    if not re.search(r"Phase 5b Cross-tree transitions\s+\[GPU\]", java_log):
+                        raise AssertionError("Java cross-tree reference did not use GPU")
+                    if "falling back to CPU" in java_log:
+                        raise AssertionError("Java GPU cross-tree reference fell back to CPU")
                 if topology(java_tree.read_text()) != topology(native_tree.read_text()):
                     raise AssertionError("rooted output topology differs")
                 if score(java_log) != score(log):
@@ -223,5 +232,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--native", type=pathlib.Path, required=True)
     parser.add_argument("--gpu", type=pathlib.Path)
+    parser.add_argument("--java-gpu", action="store_true",
+                        help="run Java inference reference in strict CUDA mode")
     parser.add_argument("--output", type=pathlib.Path, required=True)
     sys.exit(evaluate(parser.parse_args()))

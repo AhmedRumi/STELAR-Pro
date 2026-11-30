@@ -4,7 +4,7 @@ CUDA_ARCH ?= all-major
 BUILD ?= build
 CPPFLAGS += -Iinclude -DSTELAR_SOURCE_ROOT='"$(abspath ..)"'
 CXXFLAGS ?= -O3 -g -std=c++17 -ffp-contract=off -Wall -Wextra -pthread
-CORE = src/core.cpp src/s4.cpp src/s6.cpp
+CORE = src/core.cpp src/indexed.cpp src/s4.cpp src/s6.cpp
 OBJECTS = $(patsubst src/%.cpp,$(BUILD)/%.o,$(CORE))
 .PHONY: all cpu gpu test test-gpu clean
 all: cpu
@@ -24,17 +24,24 @@ $(BUILD)/test_s4: test/test_s4.cpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ -o $@
 $(BUILD)/test_core: test/test_core.cpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ -o $@
+$(BUILD)/test_indexed: test/test_indexed.cpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $^ -o $@
+$(BUILD)/test_indexed_cuda: test/test_indexed.cpp $(OBJECTS) $(BUILD)/cuda.o | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -c $< -o $(BUILD)/test_indexed_cuda.o
+	$(NVCC) -std=c++17 -Xcompiler=-pthread $(BUILD)/test_indexed_cuda.o $(OBJECTS) $(BUILD)/cuda.o -o $@
 $(BUILD)/test_s6: test/test_s6.cpp src/s6.cpp $(filter-out $(BUILD)/s6.o,$(OBJECTS)) $(BUILD)/cuda_stub.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $(filter-out src/s6.cpp,$^) -o $@
 $(BUILD)/test_cuda: test/test_cuda.cpp $(OBJECTS) $(BUILD)/cuda.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $(BUILD)/test_cuda.o
 	$(NVCC) -std=c++17 -Xcompiler=-pthread $(BUILD)/test_cuda.o $(OBJECTS) $(BUILD)/cuda.o -o $@
-test: cpu $(BUILD)/test_s4 $(BUILD)/test_core $(BUILD)/test_s6
+test: cpu $(BUILD)/test_s4 $(BUILD)/test_core $(BUILD)/test_s6 $(BUILD)/test_indexed
 	$(BUILD)/test_core
 	$(BUILD)/test_s4
 	$(BUILD)/test_s6
+	$(BUILD)/test_indexed
 	python3 test/parity.py --native bin/stelar-pro-cpp-cpu --output $(BUILD)/parity
-test-gpu: gpu $(BUILD)/test_cuda
+test-gpu: gpu $(BUILD)/test_cuda $(BUILD)/test_indexed_cuda
 	$(BUILD)/test_cuda
+	$(BUILD)/test_indexed_cuda --gpu
 clean:
 	$(RM) $(BUILD)/*.o $(BUILD)/test_s4 bin/stelar-pro-cpp bin/stelar-pro-cpp-cpu

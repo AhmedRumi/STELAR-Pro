@@ -134,6 +134,7 @@ void help() {
         << version
         << "\nUsage: stelar-pro-cpp -i genes.trees [-o species.tree] [options]\n"
            "  --search-space s1|s2|s3   Java S1, S4, S6 respectively (default s1)\n"
+           "  --intersection I1|I2     I1 bitsets; I2 indexed ranges/binary search (default I2)\n"
            "  --cpu | --gpu | --auto | --gpu-strict\n"
            "  -t, --threads N          CPU worker limit\n"
            "  --cross-tree-splits | --no-cross-tree-splits\n"
@@ -193,6 +194,7 @@ Config parse(int argc, char **argv) {
     Config c;
     c.threads = std::max(1U, std::thread::hardware_concurrency());
     std::set<std::string> values = {"--search-space",
+                                    "--intersection",
                                     "--search-mode",
                                     "--s3-rounds",
                                     "--s6-rounds",
@@ -333,7 +335,13 @@ Config parse(int argc, char **argv) {
             c.output = v;
         else if (k == "--log-file")
             c.log_file = v;
-        else if (k == "--search-space") {
+        else if (k == "--intersection") {
+            for (char &letter : v)
+                letter = static_cast<char>(std::toupper(static_cast<unsigned char>(letter)));
+            if (v != "I1" && v != "I2")
+                throw std::invalid_argument("--intersection expects I1|I2");
+            c.intersection = v == "I1" ? Intersection::I1 : Intersection::I2;
+        } else if (k == "--search-space") {
             // Keep preset reset order compatible with Java CliPresets; cross
             // tree overrides remain independent of preset position.
             for (auto reset :
@@ -532,7 +540,8 @@ int legacy_consensus_verifier(const Config &cfg, int argc, char **argv) {
         std::string arg = argv[i], key = arg.substr(0, arg.find('='));
         if (key == "--no-build" || key == "--no-notify" || key == "-nn")
             continue;
-        if (key == "--xms" || key == "--Xms" || key == "--xmx" || key == "--Xmx") {
+        if (key == "--xms" || key == "--Xms" || key == "--xmx" || key == "--Xmx" ||
+            key == "--intersection") {
             if (arg.find('=') == std::string::npos)
                 ++i;
             continue;
@@ -622,7 +631,7 @@ void dump_sets(const CandidateSpace &c, const Registry &r, const std::string &pa
         if (c.eligible[i]) {
             out << i << '\t' << c.sets.count(i) << '\t';
             bool first = true;
-            for (Id t : members(c.sets.bits(i))) {
+            for (Id t : c.sets.member_ids(i)) {
                 if (!first)
                     out << ',';
                 first = false;
@@ -751,7 +760,7 @@ bool matrix_diagnostic(const std::vector<Tree> &genes, const Registry &reg, cons
     return true;
 }
 Score fixed_score(const Tree &t, const Observations &o, const Registry &r, const Config &cfg) {
-    CandidateSpace c(r.size());
+    CandidateSpace c(r.size(), cfg.intersection);
     c.add_tree(t, false);
     c.finalize();
     auto ids = c.reachable(false);
@@ -786,6 +795,10 @@ int execute(Config cfg) {
     }
     log(cfg, std::string(version) + "; " + (cfg.compute == Config::GPU ? "CUDA: " + gpu : "CPU") +
                  "; " + std::to_string(cfg.threads) + " workers");
+    log(cfg, std::string("Intersection strategy: ") +
+                 (cfg.intersection == Intersection::I2
+                      ? "I2 (indexed subtree tuples, duplicate-aware binary search)"
+                      : "I1 (interned bitsets/popcount)"));
     if (cfg.score_type == "double")
         log(cfg, "--large-n-score-type double accepted for CLI compatibility; native weights "
                  "remain exact (64-bit when safe, otherwise 128-bit), without FP64 rounding.");
@@ -883,7 +896,7 @@ int execute(Config cfg) {
         if (t.leaves.size() != reg.size() || cardinality(t.taxa()) != reg.size())
             throw std::invalid_argument(
                 "Species tree must contain every effective taxon exactly once");
-        auto observations = build_observations(genes);
+        auto observations = build_observations(genes, cfg.intersection);
         auto score = fixed_score(t, observations, reg, cfg);
         std::string text = "Final triplet score = " + score_string(score) + "\n";
         log(cfg, text);
@@ -897,7 +910,7 @@ int execute(Config cfg) {
     if (matrix_diagnostic(genes, reg, cfg))
         return 0;
     auto prep = std::chrono::steady_clock::now();
-    CandidateSpace candidates(reg.size());
+    CandidateSpace candidates(reg.size(), cfg.intersection);
     if (cfg.mode == 1) {
         for (auto &t : genes)
             candidates.add_tree(t, true);
@@ -920,7 +933,7 @@ int execute(Config cfg) {
         dump_sets(candidates, reg, cfg.dump_clusters);
     if (cfg.option("--verify-hash") || cfg.option("--verify-clusters"))
         dump_sets(candidates, reg, cfg.output.empty() ? "cpp-clusters.tsv" : cfg.output);
-    auto observations = build_observations(genes);
+    auto observations = build_observations(genes, cfg.intersection);
     log(cfg,
         "Original unique rooted partitions: " + std::to_string(observations.partitions.size()));
     if (cfg.option("--verify-partitions")) {
@@ -930,7 +943,7 @@ int execute(Config cfg) {
             for (size_t j = 0; j < p.children; ++j) {
                 f << '\t';
                 for (Id tax :
-                     members(observations.sets.bits(observations.child_sets[p.offset + j])))
+                     observations.sets.member_ids(observations.child_sets[p.offset + j]))
                     f << reg.names[tax] << ',';
             }
             f << '\n';
@@ -942,7 +955,7 @@ int execute(Config cfg) {
         std::ostringstream f;
         for (auto &s : candidates.splits) {
             for (Id id : {s.parent, s.left, s.right}) {
-                for (Id tax : members(candidates.sets.bits(id)))
+                for (Id tax : candidates.sets.member_ids(id))
                     f << reg.names[tax] << ',';
                 f << '\t';
             }
@@ -971,7 +984,7 @@ int execute(Config cfg) {
         }
         for (auto &t : rawgenes)
             t = restrict_tree(t, map);
-        auto rawobs = build_observations(rawgenes);
+        auto rawobs = build_observations(rawgenes, cfg.intersection);
         final_score = fixed_score(result.tree, rawobs, reg, cfg);
     }
     log(cfg, "Inference DP: optimization-objective triplet score = " + score_string(result.score));
@@ -984,7 +997,9 @@ int execute(Config cfg) {
                  " s; peak RSS: " + std::to_string(usage.ru_maxrss) + " KiB");
     if (!cfg.output.empty()) {
         std::ostringstream s;
-        s << "{\n  \"mode\": \"s" << cfg.mode << "\",\n  \"taxa\": " << reg.size()
+        s << "{\n  \"mode\": \"s" << cfg.mode << "\",\n  \"intersection\": \""
+          << (cfg.intersection == Intersection::I2 ? "I2" : "I1")
+          << "\",\n  \"taxa\": " << reg.size()
           << ",\n  \"families\": " << genes.size() << ",\n  \"clusters\": " << result.clusters
           << ",\n  \"splits\": " << result.splits << ",\n  \"scored_splits\": " << result.scored
           << ",\n  \"partitions\": " << observations.partitions.size()

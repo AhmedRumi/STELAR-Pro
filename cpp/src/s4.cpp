@@ -492,8 +492,9 @@ void add_s4_candidates(CandidateSpace &candidates, const std::vector<Tree> &gene
             if (dump)
                 dump << newick(tree, registry) << '\n';
             candidates.add_tree(tree, false);
-            // Sets/transitions own packed species masks. No completed topology
-            // or dense exemplar index survives candidate insertion.
+            // Completed topology dies here. I1 retains interned masks; I2
+            // retains only shared compact order/occurrence indexes needed by
+            // novel tuples, never this node graph or a global-sized index.
             tree = Tree{};
         }
     }

@@ -355,12 +355,7 @@ uint64_t words_hash(const uint64_t *b, size_t n) {
     return h;
 }
 uint64_t first_hash(const SetPool &s, Id i) {
-    uint64_t h = 0, seed = mix(0xDEADBEEFCAFEULL);
-    for (Id t : members(s.bits(i))) {
-        uint64_t v = mix(t + seed);
-        h += v ? v : 1;
-    }
-    return h;
+    return s.first_hash(i);
 }
 std::string quote(const std::string &s) {
     if (s.find_first_of(" ()[],;:'\t\r\n") == std::string::npos)
@@ -625,6 +620,10 @@ void JavaRandom::shuffle(std::vector<Id> &v) {
         std::swap(v[i - 1], v[next_int(i)]);
 }
 void SetPool::rehash(size_t capacity) {
+    if (indexed()) {
+        indexed_rehash(capacity);
+        return;
+    }
     std::vector<Id> fresh(capacity, none);
     for (Id id = 0; id < records.size(); ++id) {
         auto &r = records[id];
@@ -636,6 +635,8 @@ void SetPool::rehash(size_t capacity) {
     slots.swap(fresh);
 }
 Id SetPool::find(const Bits &raw) const {
+    if (indexed())
+        return find_indexed_members(members(raw));
     if (slots.empty())
         return none;
     size_t n = raw.size();
@@ -652,6 +653,15 @@ Id SetPool::find(const Bits &raw) const {
     return none;
 }
 Id SetPool::intern(const Bits &raw) {
+    if (indexed()) {
+        auto taxa = members(raw);
+        Id known = find_indexed_members(taxa);
+        if (known != none)
+            return known;
+        auto tree = std::make_shared<IndexedTree>(taxa);
+        return intern_range(tree, 0, static_cast<uint32_t>(taxa.size()), false,
+                            indexed_fingerprint(taxa));
+    }
     if (slots.empty() || (records.size() + 1) * 10 > slots.size() * 7)
         rehash(slots.empty() ? 16 : slots.size() * 2);
     size_t n = raw.size();
@@ -677,10 +687,20 @@ Id SetPool::intern(const Bits &raw) {
     return id;
 }
 Bits SetPool::bits(Id i) const {
+    if (indexed()) {
+        Bits result;
+        for (Id taxon : member_ids(i)) {
+            result.resize(std::max(result.size(), size_t(taxon / 64 + 1)));
+            result[taxon / 64] |= 1ULL << (taxon % 64);
+        }
+        return result;
+    }
     auto &r = records.at(i);
     return Bits(arena.begin() + r.offset, arena.begin() + r.offset + r.words);
 }
 uint32_t SetPool::intersect(Id a, const SetPool &b, Id c) const {
+    if (indexed() || b.indexed())
+        return indexed_intersection(*this, a, b, c);
     auto &r = records[a];
     auto &s = b.records[c];
     uint32_t n = 0;
@@ -688,8 +708,18 @@ uint32_t SetPool::intersect(Id a, const SetPool &b, Id c) const {
         n += __builtin_popcountll(arena[r.offset + i] & b.arena[s.offset + i]);
     return n;
 }
-CandidateSpace::CandidateSpace(size_t n) : root(none), taxa(n) {
-    root = add_cluster(full_set(n), false);
+CandidateSpace::CandidateSpace(size_t n, Intersection mode) : sets(mode), root(none), taxa(n) {
+    if (sets.indexed()) {
+        if (n >= none)
+            throw std::length_error("Too many species for indexed candidates");
+        std::vector<Id> all(n);
+        std::iota(all.begin(), all.end(), 0);
+        auto tree = std::make_shared<IndexedTree>(all);
+        root = sets.intern_range(tree, 0, static_cast<uint32_t>(n), false,
+                                 indexed_fingerprint(all));
+        eligible.resize(sets.records.size(), false);
+    } else
+        root = add_cluster(full_set(n), false);
 }
 Id CandidateSpace::add_cluster(const Bits &b, bool candidate) {
     Id id = sets.intern(b);
@@ -732,6 +762,10 @@ void CandidateSpace::add_split(Id p, Id a, Id b) {
     transitions.clear();
 }
 void CandidateSpace::add_tree(const Tree &t, bool original) {
+    if (sets.indexed()) {
+        indexed_add_tree(*this, t, original);
+        return;
+    }
     std::vector<Bits> live(t.nodes.size());
     for (Id i : t.postorder()) {
         const auto &v = t.nodes[i];
@@ -781,6 +815,22 @@ void CandidateSpace::add_cross(const Config &cfg) {
         }
     parents.push_back(root);
     std::vector<std::vector<std::pair<Id, Id>>> out(parents.size());
+    if (sets.indexed()) {
+        log(cfg, "I2 cross-tree candidates: CPU sparse range membership (no dense masks)");
+        parallel_for(parents.size(), cfg.threads, [&](size_t k) {
+            Id parent = parents[k];
+            for (size_t size = 1; size <= sets.count(parent) / 2; ++size)
+                for (Id child : bins[size]) {
+                    Id residual = sets.find_difference(parent, child);
+                    if (residual != none && eligible[residual])
+                        out[k].emplace_back(child, residual);
+                }
+        });
+        for (size_t k = 0; k < parents.size(); ++k)
+            for (auto [left, right] : out[k])
+                add_split(parents[k], left, right);
+        return;
+    }
     parallel_for(parents.size(), cfg.threads, [&](size_t k) {
         Id p = parents[k];
         Bits a = sets.bits(p);
@@ -833,7 +883,9 @@ std::vector<Id> CandidateSpace::reachable(bool prune) const {
     }
     return out;
 }
-Observations build_observations(const std::vector<Tree> &trees) {
+Observations build_observations(const std::vector<Tree> &trees, Intersection mode) {
+    if (mode == Intersection::I2)
+        return build_indexed_observations(trees);
     Observations o;
     std::unordered_map<uint64_t, std::vector<Id>> index;
     for (auto &t : trees) {
@@ -958,10 +1010,10 @@ InferenceResult infer(CandidateSpace &c, const Observations &o, const Registry &
         for (Id i : ids) {
             auto &s = c.splits[i];
             f << i << '\t' << score_string(w[i]) << '\t';
-            for (Id t : members(c.sets.bits(s.left)))
+            for (Id t : c.sets.member_ids(s.left))
                 f << r.names[t] << ',';
             f << '\t';
-            for (Id t : members(c.sets.bits(s.right)))
+            for (Id t : c.sets.member_ids(s.right))
                 f << r.names[t] << ',';
             f << '\n';
         }
@@ -994,7 +1046,7 @@ InferenceResult infer(CandidateSpace &c, const Observations &o, const Registry &
         Id i = chosen[p];
         if (i == none) {
             std::vector<Id> ch;
-            for (Id tax : members(c.sets.bits(p)))
+            for (Id tax : c.sets.member_ids(p))
                 ch.push_back(t.add_leaf(tax));
             node[p] = ch.size() == 1 ? ch[0] : t.add_internal(ch);
             continue;
@@ -1027,13 +1079,13 @@ Focus cpu_focus(const Observations &o, size_t n, Id x, const std::vector<Id> &se
     for (auto &p : o.partitions)
         for (size_t side = 0; side < p.children; ++side) {
             Id a = o.child_sets[p.offset + side];
-            if (!contains(o.sets.bits(a), x))
+            if (!o.sets.contains(a, x))
                 continue;
-            auto inside = members(o.sets.bits(a));
+            auto inside = o.sets.member_ids(a);
             for (size_t out = 0; out < p.children; ++out) {
                 if (side == out)
                     continue;
-                auto outside = members(o.sets.bits(o.child_sets[p.offset + out]));
+                auto outside = o.sets.member_ids(o.child_sets[p.offset + out]);
                 for (size_t i = 0; i < outside.size(); ++i) {
                     Id u = outside[i];
                     if (u == x || map[u] < 0)

@@ -84,7 +84,8 @@ def main():
     parser.add_argument("--rounds", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--cross-tree", action="store_true")
-    parser.add_argument("--gpu", action="store_true", help="native GPU versus Java CPU")
+    parser.add_argument("--gpu", action="store_true", help="run native inference in strict CUDA mode")
+    parser.add_argument("--java-gpu", action="store_true", help="run Java reference in strict CUDA mode")
     parser.add_argument("--seed", type=int, default=0xDEADBEEFCAFE)
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
@@ -101,7 +102,7 @@ def main():
             for threads in args.threads:
                 folder = args.work / f"n{n}-r{rounds}-t{threads}"
                 folder.mkdir(exist_ok=True)
-                options = ["--cpu", "--threads", str(threads), "--s6-rounds", str(rounds),
+                options = ["--threads", str(threads), "--s6-rounds", str(rounds),
                            "--s6-seed", str(args.seed), "--input", str(input_file)]
                 if args.cross_tree:
                     options.append("--cross-tree-splits")
@@ -109,17 +110,24 @@ def main():
                 native_tree = folder / "native.tree"
                 java_log = run(["java", "-Xmx2g", f"-Dstelarpro.home={ROOT}",
                                 f"-Djava.library.path={ROOT / 'native'}", "-cp", str(classes),
-                                "stelarx.Main", *options, "--search-space", "S6",
+                                "stelarx.Main", "--gpu-strict" if args.java_gpu else "--cpu",
+                                *options, "--search-space", "S6",
                                 "--output", str(java_tree)], folder, "java")
-                native_log = run([str(args.native), *options, "--search-space", "s3",
-                                  *(["--gpu-strict"] if args.gpu else []),
+                native_log = run([str(args.native), "--gpu-strict" if args.gpu else "--cpu",
+                                  *options, "--search-space", "s3",
                                   "--output", str(native_tree)], folder, "native")
                 java_score = int(re.findall(r"Final triplet score = (\d+)", java_log)[-1])
                 native_score = int(re.findall(r"Final triplet score = (\d+)", native_log)[-1])
                 java_calls = list(map(int, re.findall(r"Weight table: (\d+) splits scored", java_log)))
                 native_calls = list(map(int, re.findall(r"Weight calculation: (\d+) scored splits", native_log)))
                 missing = clades(java_tree.read_text()) ^ clades(native_tree.read_text())
+                if args.java_gpu and args.cross_tree:
+                    assert re.search(r"Phase 5b Cross-tree transitions\s+\[GPU\]", java_log), \
+                        "Java reference cross-tree construction did not use GPU"
+                    assert "falling back to CPU" not in java_log, "Java cross-tree CPU fallback"
                 row = dict(taxa=n, rounds=rounds, threads=threads, seed=args.seed, java_score=java_score,
+                           java_compute="gpu" if args.java_gpu else "cpu",
+                           native_compute="gpu" if args.gpu else "cpu",
                            native_score=native_score, java_weight_calls=java_calls,
                            native_weight_calls=native_calls, different_rooted_clades=len(missing))
                 results.append(row)

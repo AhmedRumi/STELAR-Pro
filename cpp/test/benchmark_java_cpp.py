@@ -146,6 +146,8 @@ def run_one(case: dict, method: tuple, args, manifest: dict) -> dict:
                 f"-Djava.library.path={ROOT / 'native'}", "-cp", str(args.classes), "stelarx.Main"])
     command += ["--input", case["input"], "--output", str(tree), "--search-space", mode,
                 "--gpu-strict", "--threads", str(args.threads)]
+    if engine == "cpp" and getattr(args, "intersection", None):
+        command += ["--intersection", args.intersection]
     signature = dict(command=command, input_sha256=case["input_sha256"], truth_sha256=case["truth_sha256"],
                      engine_sha256=manifest["cpp_binary_sha256"] if engine == "cpp" else manifest["java_source_sha256"],
                      native_backend_sha256=manifest["native_backend_sha256"])

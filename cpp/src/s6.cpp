@@ -196,6 +196,23 @@ struct ColourIndex {
         frequency.reserve(observed.partitions.size());
         parts.push_back(0);
         part_of_child.resize(observed.child_sets.size());
+        auto visit_taxa = [&](Id set, const auto &visit) {
+            if (observed.sets.indexed()) {
+                for (Id taxon : observed.sets.member_ids(set))
+                    visit(taxon);
+            } else {
+                // Keep I1's allocation-free word walk unchanged.
+                const uint64_t *words = observed.sets.data(set);
+                for (uint32_t w = 0; w < observed.sets.records[set].words; ++w) {
+                    uint64_t word = words[w];
+                    while (word) {
+                        Id taxon = 64 * w + static_cast<Id>(__builtin_ctzll(word));
+                        word &= word - 1;
+                        visit(taxon);
+                    }
+                }
+            }
+        };
         for (Id p = 0; p < observed.partitions.size(); ++p) {
             const Observation &part = observed.partitions[p];
             if (part.offset != parts.back())
@@ -204,17 +221,11 @@ struct ColourIndex {
                 Id child = static_cast<Id>(part.offset + c);
                 part_of_child[child] = p;
                 Id set = observed.child_sets[child];
-                const uint64_t *words = observed.sets.data(set);
-                for (uint32_t w = 0; w < observed.sets.records[set].words; ++w) {
-                    uint64_t word = words[w];
-                    while (word) {
-                        Id taxon = 64 * w + static_cast<Id>(__builtin_ctzll(word));
-                        word &= word - 1;
-                        if (taxon >= n)
-                            throw std::runtime_error("Invalid S3 observation species");
-                        ++offsets[taxon + 1];
-                    }
-                }
+                visit_taxa(set, [&](Id taxon) {
+                    if (taxon >= n)
+                        throw std::runtime_error("Invalid S3 observation species");
+                    ++offsets[taxon + 1];
+                });
             }
             parts.push_back(static_cast<Id>(part.offset + part.children));
             frequency.push_back(part.frequency);
@@ -225,15 +236,7 @@ struct ColourIndex {
         std::vector<uint64_t> cursor = offsets;
         for (Id child = 0; child < observed.child_sets.size(); ++child) {
             Id set = observed.child_sets[child];
-            const uint64_t *words = observed.sets.data(set);
-            for (uint32_t w = 0; w < observed.sets.records[set].words; ++w) {
-                uint64_t word = words[w];
-                while (word) {
-                    Id taxon = 64 * w + static_cast<Id>(__builtin_ctzll(word));
-                    word &= word - 1;
-                    memberships[cursor[taxon]++] = child;
-                }
-            }
+            visit_taxa(set, [&](Id taxon) { memberships[cursor[taxon]++] = child; });
         }
     }
 };
@@ -669,7 +672,7 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
     DiscoResult disco = decompose(genes, n, Scope::DUPLICATION, cfg);
     if (disco.trees.empty())
         throw std::runtime_error("S3 needs at least one DISCO component");
-    Observations observed = build_observations(genes);
+    Observations observed = build_observations(genes, cfg.intersection);
     ColourIndex colour(observed, n);
     std::unique_ptr<CudaFocus> gpu;
     if (cfg.compute != Config::CPU) {
@@ -705,13 +708,13 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
                 subset.add(registry.names[taxon]);
             std::vector<Tree> restricted_genes = restrict_genes(genes, selected, n);
             std::vector<Tree> guides = backbone_guides(disco.trees, selected, n, cfg);
-            CandidateSpace candidates(m);
+            CandidateSpace candidates(m, cfg.intersection);
             for (const Tree &guide : guides)
                 candidates.add_tree(guide, true);
             if (cfg.cross_tree)
                 candidates.add_cross(cfg);
             candidates.finalize();
-            Observations backbone_observed = build_observations(restricted_genes);
+            Observations backbone_observed = build_observations(restricted_genes, cfg.intersection);
             InferenceResult inferred = infer(candidates, backbone_observed, subset, cfg);
             tree.import(inferred.tree, selected);
         } // Release backbone trees, cluster tables, transitions and scoring buffers.
