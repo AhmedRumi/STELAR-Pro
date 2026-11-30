@@ -1,9 +1,9 @@
 # STELAR-Pro C++17
 
 Separate native implementation of the three retained production search modes.
-The Java sources, Java launchers, frozen temporary executables and original JNI
-sources are unchanged. Temporary build recipes were adjusted only to link the
-new indexed core and forward the selector when rebuilt. CPU and CUDA inference
+The Java sources, Java launchers and original JNI sources are unchanged.
+The current temporary executables also link the indexed core and forward the
+intersection selector. CPU and CUDA inference
 are implemented here, not by
 launching Java.
 
@@ -23,6 +23,31 @@ occurrence indexes with duplicate-aware binary-search intersections. I1 keeps
 the original native interned-bitset/popcount backend. The selector also applies
 to fixed-tree scoring, s3 backbone DPs and focused placement support. The selected
 strategy is written to the log and output `.stats.json`; Java is unchanged.
+
+The four current temporary alternatives also accept `--intersection I1|I2`,
+with **I2 as their default**, in both CPU and CUDA executables:
+
+| Temporary alternative | Executable under `cpp/temporary-builds/` |
+|---|---|
+| Duplication-scope s2 | `s2-duplication-scope/bin/stelar-pro-cpp-s2-duplication` |
+| Guide-bounded s2 | `s2-guide-topdown/bin/stelar-pro-cpp-s2-guide-bounded` |
+| Top-down s2 | `s2-guide-topdown/bin/stelar-pro-cpp-s2-top-down` |
+| Partition-DP s3 | `s3-partition-dp/bin/stelar-pro-cpp-s3-partition-dp` |
+
+Append `-cpu` for each CPU-only executable. For partition-DP s3, the selector
+applies to every backbone, partition and final weight call, including optional
+CUDA cross-tree construction. Build all current alternatives from the repository
+root with:
+
+```sh
+make -C cpp/temporary-builds/s2-duplication-scope -j4 cpu gpu
+make -C cpp/temporary-builds/s2-guide-topdown -j4 cpu gpu
+make -C cpp/temporary-builds/s3-partition-dp -j4 cpu gpu
+```
+
+The standard paths were rebuilt and checked on 2026-11-30. Previous executables
+are retained under `cpp/validation/temporary-intersections-rollout-20261130/previous-bin/`.
+Those historical copies retain their original CLI/defaults.
 
 ## Build and run
 

@@ -11,6 +11,10 @@ bin/stelar-pro-cpp-s2-top-down --search-space s2 -i genes.trees -o tree.tre
 
 CPU-only executable names end in -cpu. The unchanged CLI flags remain
 available. No S1 candidates and no cross-tree transitions are added by default.
+Both variants accept `--intersection I1|I2`, defaulting to **I2**. This selects
+the shared candidate/observation representation, weights and optional CUDA
+cross-tree constructor. The standard CPU/CUDA executables were rebuilt and
+validated on 2026-11-30; historical binaries were preserved separately.
 --cross-tree-splits independently changes transition construction after these
 candidate trees are emitted. --exhaustive explicitly selects the shared
 production exhaustive construction: S1 candidates plus global DISCO completion.

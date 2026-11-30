@@ -1,4 +1,4 @@
-// Generated temporary overlay of s6.cpp SHA256 6254d24049df9e66f470f9e8419130df8e47a5dfb57f6c1719cc2963bc2d848f
+// Generated temporary overlay of s6.cpp SHA256 84311419902593ae5a3cf51e7a6845e0aa295f761c2d7392236cead936aa5053
 #include "stelar/core.hpp"
 
 #include <array>
@@ -197,6 +197,23 @@ struct ColourIndex {
         frequency.reserve(observed.partitions.size());
         parts.push_back(0);
         part_of_child.resize(observed.child_sets.size());
+        auto visit_taxa = [&](Id set, const auto &visit) {
+            if (observed.sets.indexed()) {
+                for (Id taxon : observed.sets.member_ids(set))
+                    visit(taxon);
+            } else {
+                // Keep I1's allocation-free word walk unchanged.
+                const uint64_t *words = observed.sets.data(set);
+                for (uint32_t w = 0; w < observed.sets.records[set].words; ++w) {
+                    uint64_t word = words[w];
+                    while (word) {
+                        Id taxon = 64 * w + static_cast<Id>(__builtin_ctzll(word));
+                        word &= word - 1;
+                        visit(taxon);
+                    }
+                }
+            }
+        };
         for (Id p = 0; p < observed.partitions.size(); ++p) {
             const Observation &part = observed.partitions[p];
             if (part.offset != parts.back())
@@ -205,17 +222,11 @@ struct ColourIndex {
                 Id child = static_cast<Id>(part.offset + c);
                 part_of_child[child] = p;
                 Id set = observed.child_sets[child];
-                const uint64_t *words = observed.sets.data(set);
-                for (uint32_t w = 0; w < observed.sets.records[set].words; ++w) {
-                    uint64_t word = words[w];
-                    while (word) {
-                        Id taxon = 64 * w + static_cast<Id>(__builtin_ctzll(word));
-                        word &= word - 1;
-                        if (taxon >= n)
-                            throw std::runtime_error("Invalid S3 observation species");
-                        ++offsets[taxon + 1];
-                    }
-                }
+                visit_taxa(set, [&](Id taxon) {
+                    if (taxon >= n)
+                        throw std::runtime_error("Invalid S3 observation species");
+                    ++offsets[taxon + 1];
+                });
             }
             parts.push_back(static_cast<Id>(part.offset + part.children));
             frequency.push_back(part.frequency);
@@ -226,15 +237,7 @@ struct ColourIndex {
         std::vector<uint64_t> cursor = offsets;
         for (Id child = 0; child < observed.child_sets.size(); ++child) {
             Id set = observed.child_sets[child];
-            const uint64_t *words = observed.sets.data(set);
-            for (uint32_t w = 0; w < observed.sets.records[set].words; ++w) {
-                uint64_t word = words[w];
-                while (word) {
-                    Id taxon = 64 * w + static_cast<Id>(__builtin_ctzll(word));
-                    word &= word - 1;
-                    memberships[cursor[taxon]++] = child;
-                }
-            }
+            visit_taxa(set, [&](Id taxon) { memberships[cursor[taxon]++] = child; });
         }
     }
 };
@@ -666,12 +669,12 @@ InferenceResult subset_triplet_dp(const std::vector<Tree> &genes,
     Registry subset;
     for (Id taxon : selected)
         subset.add(registry.names.at(taxon));
-    Observations observed;
+    Observations observed(cfg.intersection);
     {
         std::vector<Tree> restricted = restrict_genes(genes, selected, registry.size());
-        observed = build_observations(restricted);
+        observed = build_observations(restricted, cfg.intersection);
     } // The scoring forest is no longer needed after exact partition extraction.
-    CandidateSpace candidates(selected.size());
+    CandidateSpace candidates(selected.size(), cfg.intersection);
     {
         std::vector<Tree> guides = backbone_guides(components, selected, registry.size(), cfg);
         for (const Tree &guide : guides)
@@ -738,7 +741,7 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
     DiscoResult disco = decompose(genes, n, Scope::DUPLICATION, cfg);
     if (disco.trees.empty())
         throw std::runtime_error("S3 needs at least one DISCO component");
-    Observations observed = build_observations(genes);
+    Observations observed = build_observations(genes, cfg.intersection);
     ColourIndex colour(observed, n);
     std::unique_ptr<CudaFocus> gpu;
     if (cfg.compute != Config::CPU) {

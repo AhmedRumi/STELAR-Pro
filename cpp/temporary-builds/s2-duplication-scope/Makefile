@@ -12,9 +12,11 @@ build bin:
 	mkdir -p $@
 build/main.o: main.cpp $(CPP)/src/main.cpp $(CPP)/include/stelar/core.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
-cpu: build/main.o | bin
-	$(MAKE) -C $(CPP) build/core.o build/indexed.o build/s4.o build/s6.o build/cuda_stub.o
-	$(CXX) $(CXXFLAGS) build/main.o $(CORE) $(CPP)/build/cuda_stub.o -o bin/stelar-pro-cpp-s2-duplication-cpu
-gpu: build/main.o | bin
-	$(MAKE) -C $(CPP) build/core.o build/indexed.o build/s4.o build/s6.o build/cuda.o CUDA_ARCH=$(CUDA_ARCH)
-	$(NVCC) -std=c++17 -O3 -arch=$(CUDA_ARCH) -Xcompiler=-pthread build/main.o $(CORE) $(CPP)/build/cuda.o -o bin/stelar-pro-cpp-s2-duplication
+bin/stelar-pro-cpp-s2-duplication-cpu: build/main.o $(CORE) $(CPP)/build/cuda_stub.o | bin
+	$(CXX) $(CXXFLAGS) $^ -o $@
+bin/stelar-pro-cpp-s2-duplication: build/main.o $(CORE) $(CPP)/build/cuda.o | bin
+	$(NVCC) -std=c++17 -O3 -arch=$(CUDA_ARCH) -Xcompiler=-pthread $^ -o $@
+cpu: bin/stelar-pro-cpp-s2-duplication-cpu
+gpu: bin/stelar-pro-cpp-s2-duplication
+
+include ../shared-objects.mk

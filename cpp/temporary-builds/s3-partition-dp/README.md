@@ -4,6 +4,12 @@ Created and tested on 2026-11-30. This isolated experiment changes the partition
 trees inside native s3 (Java S6). Production sources, executables and mode
 defaults are unchanged. Run this executable with `--search-space s3`.
 
+`--intersection I1|I2` is available; **I2 is the default**. The selection is
+forwarded to backbone DPs, every partition DP, final DP, focused placements and
+optional CUDA cross-tree construction. Both standard CPU/CUDA executable paths
+were rebuilt and validated on 2026-11-30. Earlier binaries are preserved under
+`cpp/validation/temporary-intersections-rollout-20261130/previous-bin/`.
+
 For each nonempty taxon group assigned to a fixed backbone edge:
 
 - One/two species have their unique rooted binary tree constructed directly.
@@ -47,9 +53,9 @@ local GPU allocations and nondeterministic candidate/attachment order.
 
 ## Build and validation
 
-The Makefile shares the existing core/main/backend objects without rebuilding
-or modifying them; only the local s6 overlay and validation objects are built.
-From this folder, with the production core CPU/CUDA objects already available:
+The Makefile shares core/main/backend objects and now tracks their actual source
+dependencies through `../shared-objects.mk`. Stale objects are rebuilt before
+linking the local overlay. From this folder:
 
 ```sh
 make -j4 cpu gpu

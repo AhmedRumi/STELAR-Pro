@@ -1,5 +1,35 @@
 # C++17 port validation
 
+## Current temporary executable rollout, 2026-11-30
+
+All eight standard temporary CPU/CUDA executables now expose `--intersection
+I1|I2` and default to I2: duplication-scope s2, guide-bounded s2, top-down s2,
+and partition-DP s3. Earlier validation used fresh executables in an isolated
+validation folder; this rollout updates the usual `temporary-builds/.../bin/`
+paths as requested. Previous binaries and the generated partition source were
+preserved under `validation/temporary-intersections-rollout-20261130/`.
+
+The duplication and partition-DP recipes now declare the shared objects' actual
+source/header dependencies, so standalone builds cannot silently reuse an old
+core/main/backend object. The partition overlay was regenerated from current
+sources; its local observations and candidate pools use `cfg.intersection`.
+
+The [standard-path check](test/check_temporary_intersections.py) passed **80/80**
+checks: explicit I1, explicit I2 and omitted-selector I2 on CPU and strict CUDA;
+local/cross/exhaustive s2; small-taxon s3 fallback; active 129-species partition
+DPs; and invalid-selector rejection for every executable. It compares rooted
+topology, candidate clades, exact objective/final scores and every weight-call
+split count. I2 GPU cross markers are required for every backbone, partition
+and final call. [Saved results](validation/temporary-intersections-rollout-20261130/checks/summary.json)
+and [per-case evidence](validation/temporary-intersections-rollout-20261130/checks/parity.json)
+are retained. Production inference source and production executable hashes are
+unchanged by this rollout.
+
+```sh
+python3 cpp/test/check_temporary_intersections.py --gpu \
+  --output cpp/validation/temporary-intersections-rollout-20261130/checks
+```
+
 ## I2 default validation, 2026-11-30
 
 `--intersection I2` is now the production default for all three native modes,
