@@ -335,8 +335,8 @@ void complete_tree(Tree &tree, const std::vector<Id> &rows, size_t n, bool scope
             throw std::runtime_error("empty completion component has no anchor");
         const Id old_parent = tree.nodes[anchor].parent, old_next = tree.nodes[anchor].next;
         const Id fresh = tree.add_leaf(x);
-        // Java's completion join has no biological event tag. Streaming S4
-        // admits it explicitly; S6 backbone hashing still respects this tag.
+        // A completion join is a proposal, not a biological event observation.
+        // S2 and S3 both admit it explicitly when extracting proposal splits.
         const Id join = tree.add_internal({anchor, fresh}, LEAF);
         tree.nodes[join].parent = old_parent;
         tree.nodes[join].next = old_next;
@@ -441,8 +441,7 @@ Tree upgma(Matrix matrix, const Config &cfg) {
 void add_s4_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
                        const Registry &registry, const Config &cfg, Scope requested_scope) {
     if (cfg.exhaustive)
-        for (const auto &tree : genes)
-            candidates.add_tree(tree, true);
+        candidates.add_trees(genes, true, cfg.threads);
     const Scope scope = cfg.exhaustive ? Scope::GLOBAL : requested_scope;
     auto disco = decompose(genes, registry.size(), scope, cfg);
     if (disco.trees.empty()) {
@@ -487,11 +486,11 @@ void add_s4_candidates(CandidateSpace &candidates, const std::vector<Tree> &gene
         parallel_for(count, cfg.threads, [&](size_t i) {
             complete_tree(disco.trees[from + i], rows, registry.size(), scope != Scope::GLOBAL);
         });
+        candidates.add_trees(disco.trees, false, cfg.threads, from, from + count);
         for (size_t i = 0; i < count; ++i) {
             auto &tree = disco.trees[from + i];
             if (dump)
                 dump << newick(tree, registry) << '\n';
-            candidates.add_tree(tree, false);
             // Completed topology dies here. I1 retains interned masks; I2
             // retains only shared compact order/occurrence indexes needed by
             // novel tuples, never this node graph or a global-sized index.

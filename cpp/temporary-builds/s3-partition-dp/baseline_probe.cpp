@@ -12,7 +12,7 @@ PreparedRound production_prepared_round(const std::vector<Tree> &genes,
                                         const Config &cfg) {
     const size_t n = registry.size();
     DiscoResult disco = decompose(genes, n, Scope::DUPLICATION, cfg);
-    Observations observed = build_observations(genes);
+    Observations observed = build_observations(genes, cfg.intersection, cfg.threads);
     JavaRandom random(cfg.seed);
     std::vector<Id> order(n);
     std::iota(order.begin(), order.end(), 0);
@@ -22,19 +22,7 @@ PreparedRound production_prepared_round(const std::vector<Tree> &genes,
                                            std::log(2.0) / 4.0)));
     PreparedRound result;
     result.selected.assign(order.begin(), order.begin() + m);
-    Registry subset;
-    for (Id taxon : result.selected)
-        subset.add(registry.names[taxon]);
-    std::vector<Tree> restricted = restrict_genes(genes, result.selected, n);
-    auto guides = backbone_guides(disco.trees, result.selected, n, cfg);
-    CandidateSpace candidates(m);
-    for (const Tree &guide : guides)
-        candidates.add_tree(guide, true);
-    if (cfg.cross_tree)
-        candidates.add_cross(cfg);
-    candidates.finalize();
-    Observations backbone_observed = build_observations(restricted);
-    InferenceResult inferred = infer(candidates, backbone_observed, subset, cfg);
+    InferenceResult inferred = backbone_dp(genes, disco.trees, registry, result.selected, cfg);
     GreedyTree backbone(n);
     backbone.import(inferred.tree, result.selected);
     result.backbone = backbone.export_tree();

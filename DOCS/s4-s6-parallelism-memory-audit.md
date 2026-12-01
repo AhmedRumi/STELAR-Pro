@@ -414,15 +414,18 @@ restriction, backbone-weight, group-matrix and NNI work. Keep input, seed,
 candidate hashes, optimum scores and topology in parity checks; measure RSS
 and process VRAM separately, running one inference at a time.
 
-## C++ update, 2026-11-30
+## C++ update, 2026-12-01
 
 Reviewed against `cpp/src/{core,indexed,s4,s6,main}.cpp` and
-`cpp/cuda/backend.cu`. These are remaining opportunities, not newly implemented
-algorithm changes. All production and current temporary modes accept I1/I2,
+`cpp/cuda/backend.cu`. The Java audit above remains a record of the Java
+implementation; the changes below are native C++ only. All production and current temporary modes accept I1/I2,
 defaulting to I2. All eight standard temporary CPU/CUDA executable paths were
 rebuilt and passed 80 selector/score/topology/cross-tree checks.
 
 ### What the runtime measurements show
+
+The following November measurements predate the December optimization work.
+They must not be used as controlled before/after timings for the new build.
 
 Java already performs expensive weight calculation in native CUDA. Removing
 JNI eliminates that boundary and Java object/GC overhead, while the native
@@ -438,34 +441,59 @@ weights, and 229.23 s whole-command wall. Existing timers do not isolate all
 restriction, hashing, placement, NNI and preprocessing costs. Finer phase
 timers/profile data should precede claims about the largest CPU cost.
 
-### Prioritized remaining work
+### Implemented in this update
+
+The proposal numbers here follow the eight-item list discussed with the user.
+
+| Proposal | Implementation |
+|---|---|
+| 1: Reuse original observations | Main constructs one immutable original-gene observation table, shared by S3 placements/NNI and final DP. Backbone restrictions still have their own subset-specific observations. |
+| 2: Batch placements and index relevant partitions | Fixed-backbone queries run in batches of at most eight with a 16 MiB output target. CUDA reuses selected-species uploads and lazily caches species-to-partition posting rows under a host-memory quota. Queries only score their relevant partitions. CPU mode evaluates independent queries on bounded workers. Edge choices and RNG draws remain in original species order. |
+| 3: Parallel restriction/hash preparation | Independent families prepare restriction results and I1/I2 hashes/indexes on bounded workers. Stable input-order merges preserve canonical IDs, partition multiplicity and tie order. |
+| 4: Stream backbone component proposals | After observed similarity is complete, 64–256 restricted DISCO component trees are completed, their candidates extracted, and their graphs released. It is these component trees, not the four final backbones, that required bounded lifetimes. |
+| 7: Early cleanup | Original gene graphs are released after their last restriction/diagnostic consumer. Observation/candidate construction-only interning tables are frozen and freed before weights; membership indexes and reconstruction dependencies remain. |
+| Independent partition UPGMA | The existing one-pass direct group-matrix accumulation is retained. Independent UPGMAs build private trees concurrently; each matrix is freed on completion. Trees attach in stable edge/node order. Worker count uses a conservative 256 MiB aggregate scratch estimate, with one oversized group allowed to run alone. |
+
+S3 backbone candidate extraction now also admits the nodes inserted during
+completion, using S2's `original=false` proposal semantics. This corrects the
+earlier event-tag filter: synthetic joins are proposals, not original biological
+observations. Original tagged genes remain the only scoring evidence. This
+candidate correction can change the inferred topology; optimization parity is
+therefore checked against a frozen build with only that correction, rather
+than requiring equality with the unchanged Java S6 filter.
+
+All group numerator matrices still coexist for the one-pass accumulation.
+They are released individually during UPGMA; this update does not claim fully
+streamed group-matrix construction or concurrent S3 rounds.
+
+The fresh, sequential S3 I2 check reduced mean wall time on the ten 200-taxon
+replicates from 7.03 to 6.43 seconds and mean peak RSS from 183.2 to 174.4 MiB.
+On 2000-taxon R1, wall time changed from 156.05 to 142.14 seconds and peak RSS
+from 1212.9 to 1114.1 MiB. All eleven runs match the completion-corrected
+reference in rooted topology, exact score and every scored-split count.
+These are observed single-run comparisons, not guaranteed speedups.
+[Full validation and limits](../cpp/VALIDATION.md#s3-candidate-correction-and-efficiency-2026-12-01),
+[per-run measurements](../cpp/validation/s3-optimizations-20261201/benchmark/SUMMARY.md).
+
+### Remaining priorities
 
 | Priority | Opportunity | Effect and implementation constraint |
 |---|---|---|
-| 1 | Share original observations between s3 guide generation and final DP | `generate_s6` builds them and `main` rebuilds them; move/share the immutable result to avoid a complete duplicate hash/index construction. Keep identical observed partitions and frequencies. |
-| 2 | Batch fixed-backbone placements and index relevant partitions by species | Placements issue one synchronous focus query per species. The I2 staged path scans all partitions on the host for each query. A species-to-partition CSR and bounded taxon tiles can amortize scans/uploads, while RNG tie choices must be consumed in original order. |
-| 3 | Parallelize restriction and per-family index/hash preparation | These loops are serial. Use bounded worker-local results followed by deterministic insertion/merge, preserving canonical IDs and equal-score ties. |
-| 4 | Stream completed backbone proposals into candidate interning | `backbone_guides` retains a completed forest before hashing. After matrix construction, complete/hash/release bounded batches, as native s2 already does. |
-| 5 | Reduce I2 GPU membership/search work and reuse CUDA buffers | Reuse a taxon's sparse row lookup for sibling ranges, specialize scalar/single-copy cases, and cache repeated cluster-child intersections in bounded tiles. Reuse call contexts; consider pinned double buffers/streams. Preserve indexed tuples and distinct-species semantics. |
-| 6 | Parallelize groups under a memory cap | Group matrices are direct but serial, and all matrices coexist. Bounded group windows/concurrent independent group UPGMAs can help. Preserve the single component distribution pass and deterministic accumulation/ties. |
-| 7 | Remove per-node allocator traffic and worker-pool resizing | `children()` creates vectors during traversals; hash merging also allocates transient bags/vectors. Use sibling iteration, reusable worker scratch and arenas. Keep the worker pool at a fixed maximum size instead of recreating it when a phase uses fewer workers; chunk tiny jobs. |
-| 8 | Try optional CPU LTO/PGO/native-target builds | Current flags already use `-O3`. Measure representative profiles and portability tradeoffs; avoid fast-math because matrix ordering/ties must match Java. |
+| 1 | Reduce I2 GPU membership/search work | Reuse sparse row searches for sibling ranges, specialize scalar/single-copy cases, and cache repeated cluster-child intersections in bounded tiles. Focused-query buffers are reused now; overlap with pinned double buffers/streams remains unimplemented. Preserve indexed tuples and distinct-species semantics. |
+| 2 | Reduce temporary allocation and worker-pool resizing | `children()` still creates vectors; small-to-large merging also allocates transient bags. Reusable worker scratch/arenas and a fixed maximum-size worker pool need separate profiling and parity checks. |
+| 3 | Further shorten group-matrix lifetimes | All numerator matrices are needed by the preserved direct accumulation pass. Compact per-group tokens or a bounded matrix window need a separate design; simply rebuilding each group's restrictions would lose the existing single-pass advantage. |
+| 4 | Optional CPU LTO/PGO/native-target builds | Current flags already use `-O3`. Measure representative profiles and portability tradeoffs; avoid fast-math because matrix ordering/ties must remain deterministic. |
 
-The first four are particularly relevant to s3. GPU intersection/search work
-is more important to s2's final weight phase. Faster CUDA kernels alone cannot
+GPU intersection/search work is more important to s2's final weight phase.
+Faster CUDA kernels alone cannot
 remove the CPU preparation, placements and NNI in s3. Most scheduling/reuse
 ideas are possible in either language; explicit arenas, layout control, templates
 and unified native CUDA ownership are especially convenient in C++.
 
 ### Remaining memory work
 
-- Release original gene node graphs after the last restriction/diagnostic
-  consumer and observation extraction; save the family count for statistics.
-- Freeze canonical set pools after cross-tree construction and release build-only
-  interning slots/source-ID maps and unneeded fingerprints. Keep counts, tuple
-  membership indexes and anything still needed for scoring/reconstruction.
-- Use bounded backbone completion and group-matrix/UPGMA lifetimes as above.
-  Reuse inactive UPGMA rows instead of maintaining scratch for all `2m-1` nodes.
+- Reuse inactive UPGMA rows instead of maintaining scratch for all `2m-1` nodes.
+  Further bound simultaneous group numerator matrices as described above.
 - Use 16-bit completion-anchor IDs up to 65,536 species. The current table is
   32-bit; at 2,001 species this saves about 7.6 MiB, so it is secondary here.
 - Compact retained source indexes only when a few referenced ranges keep a
@@ -484,10 +512,10 @@ cooperative CUDA observation reduction within each split; canonical IDs and CSR
 transitions; I2 GPU cross-tree construction; and bounded RAII-owned GPU storage.
 
 Source anchors:
-[s3 preparation](../cpp/src/s6.cpp:675),
-[final observation reconstruction](../cpp/src/main.cpp:936),
+[s3 preparation](../cpp/src/s6.cpp),
+[shared final observations and cleanup](../cpp/src/main.cpp),
 [worker pool](../cpp/src/core.cpp:538),
 [indexed hashing](../cpp/src/indexed.cpp:426),
 [CUDA indexed membership](../cpp/cuda/backend.cu:484),
-[staged focused queries](../cpp/cuda/backend.cu:1298),
+[staged focused queries](../cpp/cuda/backend.cu),
 [completion rows](../cpp/src/s4.cpp:295).

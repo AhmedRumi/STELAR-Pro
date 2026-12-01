@@ -19,30 +19,23 @@ def generate():
     helper = (HERE / "partition_dp.inc").read_text()
     source = replace_once(source, "\n} // namespace\n\nstd::vector<Tree> generate_s6(",
                           "\n" + helper + "\n} // namespace\n\nstd::vector<Tree> generate_s6(")
-    backbone = '''            Registry subset;
-            for (Id taxon : selected)
-                subset.add(registry.names[taxon]);
-            std::vector<Tree> restricted_genes = restrict_genes(genes, selected, n);
-            std::vector<Tree> guides = backbone_guides(disco.trees, selected, n, cfg);
-            CandidateSpace candidates(m, cfg.intersection);
-            for (const Tree &guide : guides)
-                candidates.add_tree(guide, true);
-            if (cfg.cross_tree)
-                candidates.add_cross(cfg);
-            candidates.finalize();
-            Observations backbone_observed = build_observations(restricted_genes, cfg.intersection);
-            InferenceResult inferred = infer(candidates, backbone_observed, subset, cfg);
-            tree.import(inferred.tree, selected);'''
-    source = replace_once(source, backbone, '''            InferenceResult inferred = subset_triplet_dp(
-                genes, disco.trees, registry, selected, cfg);
-            tree.import(inferred.tree, selected);''')
-    source = replace_once(source,
-                          "        std::vector<Matrix> matrices = partition_matrices(disco.trees, groups, n, cfg);\n",
-                          "        // Keep only one restricted group forest/DP workspace live.\n")
-    source = replace_once(source,
-                          "            Id partition = group_upgma(tree, groups[i], matrices[i]);\n            matrices[i] = Matrix();",
-                          "            Id partition = partition_triplet_dp(tree, genes, disco.trees,\n"
-                          "                                                registry, groups[i], cfg);")
+    source = replace_once(
+        source,
+        "        std::vector<Matrix> matrices = partition_matrices(disco.trees, groups, n, cfg);\n"
+        '        s3_elapsed(cfg, "partition matrix accumulation", start);\n'
+        "        start = std::chrono::steady_clock::now();\n"
+        "        const size_t nonempty = attach_partition_groups(tree, groups, edges, matrices, cfg);\n"
+        "        std::vector<Matrix>().swap(matrices);",
+        "        // Each partition DP releases its restricted forest before scoring.\n"
+        "        size_t nonempty = 0;\n"
+        "        for (size_t i = 0; i < edges.size(); ++i) {\n"
+        "            if (groups[i].empty())\n"
+        "                continue;\n"
+        "            ++nonempty;\n"
+        "            const Id partition = partition_triplet_dp(\n"
+        "                tree, genes, disco.trees, registry, groups[i], cfg);\n"
+        "            attach_partition(tree, edges[i], partition);\n"
+        "        }")
     source = replace_once(source,
                           '    JavaRandom random(cfg.seed);',
                           '    log(cfg, "Temporary S3: partition trees use subset-local triplet DP");\n'

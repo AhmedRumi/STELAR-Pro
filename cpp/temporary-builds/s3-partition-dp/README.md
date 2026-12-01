@@ -1,8 +1,9 @@
 # Temporary C++ s3 with triplet-DP partition trees
 
-Created and tested on 2026-11-30. This isolated experiment changes the partition
-trees inside native s3 (Java S6). Production sources, executables and mode
-defaults are unchanged. Run this executable with `--search-space s3`.
+Created and tested on 2026-11-30; updated on 2026-12-01 to inherit the corrected
+production backbone recipe and its bounded candidate streaming. This isolated
+experiment changes the partition trees inside native s3 (Java S6). Run this
+executable with `--search-space s3`.
 
 `--intersection I1|I2` is available; **I2 is the default**. The selection is
 forwarded to backbone DPs, every partition DP, final DP, focused placements and
@@ -20,8 +21,9 @@ For each nonempty taxon group assigned to a fixed backbone edge:
   similarity before completion.
 - Complete toward the intersected scopes, add local UPGMA as a scaffold and
   infer the partition with the same candidate admission and triplet DP used
-  for a backbone. An untagged synthetic completion join retains its original
-  event status and does not gain its own candidate transition.
+  for a backbone. Every completed proposal node, including an untagged synthetic
+  join, supplies its candidate transition as in native s2. Completion never
+  supplies new scoring observations.
 - Attach the inferred local tree to the already selected backbone edge, then
   run the existing whole-tree triplet NNI and final DP unchanged.
 
@@ -42,12 +44,14 @@ backbone candidate recipe are likewise not applied to the new partition recipe.
 The compact raw DISCO pool is reused across groups/rounds. Groups are processed
 in backbone-edge order with only one restricted forest/DP workspace alive at a
 time. Restricted scoring trees are released after observation extraction;
-completed proposal trees are released after candidate extraction and before
-weights. Global group matrices are no longer allocated. The final inferred
+completed proposal trees are extracted in bounded batches and released before
+weights. Original full-gene observations are shared across placements/NNI and
+final DP. Global group matrices are no longer allocated. The final inferred
 local node arrays are appended into the compact greedy tree and their temporary
 representation is released after attachment.
 
-Local completion and similarity/weights use the existing CPU pool and CUDA
+Local restriction, observation preparation and completion use bounded workers;
+similarity/weights and batched placements use the existing CPU/CUDA
 backends. Serial outer groups avoid nested executor contention, simultaneous
 local GPU allocations and nondeterministic candidate/attachment order.
 

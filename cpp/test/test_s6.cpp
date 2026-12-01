@@ -138,6 +138,124 @@ void check_group_matrices() {
     }
 }
 
+std::vector<std::string> candidate_splits(const CandidateSpace &space) {
+    auto name = [&](Id id) {
+        std::string result;
+        for (Id taxon : space.sets.member_ids(id))
+            result += std::to_string(taxon) + ",";
+        return result;
+    };
+    std::vector<std::string> result;
+    for (const Split &split : space.splits) {
+        std::string left = name(split.left), right = name(split.right);
+        if (left > right)
+            left.swap(right);
+        result.push_back(name(split.parent) + ":" + left + "|" + right);
+    }
+    return result;
+}
+
+void check_completion_streaming() {
+    Registry registry;
+    std::vector<Tree> components;
+    for (const char *source : {"((a,b),(c,d));", "((b,e),(a,f));", "((c,f),(d,g));"})
+        components.push_back(parse_newick(source, registry));
+    const Bits all_taxa = full_set(registry.size());
+    for (Tree &component : components) {
+        component.scoped = true;
+        component.missing = set_difference(all_taxa, component.taxa());
+    }
+    const std::vector<Tree> original = components;
+    // Cross multiple bounded completion batches and preserve duplicate evidence.
+    for (size_t i = components.size(); i < 270; ++i)
+        components.push_back(original[i % original.size()]);
+    std::vector<Id> selected(registry.size());
+    std::iota(selected.begin(), selected.end(), 0);
+    Config cfg;
+    cfg.compute = Config::CPU;
+    cfg.quiet = true;
+    cfg.threads = 4;
+    for (Intersection mode : {Intersection::I1, Intersection::I2}) {
+        cfg.intersection = mode;
+        // Independent, unstreamed corrected recipe: complete all proposals,
+        // retain every synthetic split, then append the global guide last.
+        std::vector<Tree> completed = components;
+        Matrix matrix = triplet_matrix(completed, selected.size(), cfg, false);
+        auto rows = sorted_rows(matrix, cfg);
+        CandidateSpace expected(selected.size(), mode), filtered(selected.size(), mode);
+        for (Tree &component : completed) {
+            complete_tree(component, rows, selected.size(), true);
+            expected.add_tree(component, false);
+            filtered.add_tree(component, true);
+        }
+        Tree guide = upgma(std::move(matrix), cfg);
+        expected.add_tree(guide, false);
+        filtered.add_tree(guide, true);
+        assert(expected.splits.size() > filtered.splits.size());
+        CandidateSpace streamed(selected.size(), mode);
+        auto retained = backbone_guides(components, selected, registry.size(), cfg, &streamed);
+        assert(retained.empty()); // Production retains compact sets, no proposal graphs.
+        assert(candidate_splits(streamed) == candidate_splits(expected));
+        assert(streamed.eligible == expected.eligible);
+        assert(streamed.sets.records.size() == expected.sets.records.size());
+        for (size_t i = 0; i < original.size(); ++i)
+            assert(newick(components[i], registry, true) == newick(original[i], registry, true));
+        cfg.threads = 1;
+        CandidateSpace serial(selected.size(), mode);
+        backbone_guides(components, selected, registry.size(), cfg, &serial);
+        assert(candidate_splits(serial) == candidate_splits(expected));
+        cfg.threads = 4;
+    }
+}
+
+void check_parallel_group_trees() {
+    Registry registry;
+    Tree base = parse_newick("((a,b),(c,(d,e)));", registry);
+    for (const char *name : {"f", "g", "h", "i", "j", "k", "l", "m", "n", "o"})
+        registry.add(name);
+    std::vector<Id> identity(registry.size());
+    std::iota(identity.begin(), identity.end(), 0);
+    GreedyTree initial(registry.size());
+    initial.import(base, identity);
+    const auto edges = initial.preorder;
+    std::vector<std::vector<Id>> groups(edges.size());
+    groups[0] = {5, 6, 7, 8}; // Root plus descendant edges exercise attachment order.
+    groups[1] = {9};
+    groups[2] = {10, 11};
+    groups[4] = {12, 13, 14};
+    std::vector<Matrix> matrices;
+    for (const auto &group : groups) {
+        matrices.emplace_back(group.size() >= 3 ? group.size() : 0);
+        for (size_t a = 0; a < matrices.back().n; ++a)
+            for (size_t b = 0; b < a; ++b)
+                matrices.back().set(a, b, double((a + b) % 3));
+    }
+    GreedyTree expected = initial;
+    for (size_t i = 0; i < groups.size(); ++i)
+        if (!groups[i].empty())
+            attach_partition(expected, edges[i], group_upgma(expected, groups[i], matrices[i]));
+    expected.refresh();
+    Config cfg;
+    cfg.quiet = true;
+    for (int threads : {1, 4}) {
+        cfg.threads = threads;
+        auto sources = matrices;
+        GreedyTree actual = initial;
+        assert(attach_partition_groups(actual, groups, edges, sources, cfg) == 4);
+        for (const Matrix &released : sources)
+            assert(released.values.empty());
+        actual.refresh();
+        assert(newick(actual.export_tree(), registry) == newick(expected.export_tree(), registry));
+        assert(actual.nodes.size() == expected.nodes.size());
+        for (size_t i = 0; i < actual.nodes.size(); ++i) {
+            assert(actual.nodes[i].left == expected.nodes[i].left);
+            assert(actual.nodes[i].right == expected.nodes[i].right);
+            assert(actual.nodes[i].parent == expected.nodes[i].parent);
+            assert(actual.nodes[i].taxon == expected.nodes[i].taxon);
+        }
+    }
+}
+
 std::string balanced(Id first, Id end) {
     if (first + 1 == end)
         return "s" + std::to_string(first);
@@ -145,13 +263,14 @@ std::string balanced(Id first, Id end) {
     return "(" + balanced(first, middle) + "," + balanced(middle, end) + ")";
 }
 
-void check_full_path() {
+void check_full_path(Intersection mode) {
     Registry registry;
     std::vector<Tree> genes;
     genes.push_back(parse_newick(balanced(0, 129) + ";", registry));
     genes.push_back(genes.front());
     const std::string original = newick(genes.front(), registry, true);
     Config serial;
+    serial.intersection = mode;
     serial.compute = Config::CPU;
     serial.quiet = true;
     serial.seed = 0xDEADBEEFCAFE;
@@ -161,12 +280,25 @@ void check_full_path() {
     Config parallel = serial;
     parallel.threads = 3;
     auto three = generate_s6(genes, registry, parallel);
+    auto observed = build_observations(genes, serial.intersection, parallel.threads);
+    observed.sets.freeze();
+    auto reused = generate_s6(genes, registry, parallel, &observed);
+    Observations incompatible(serial.intersection == Intersection::I2 ? Intersection::I1
+                                                                     : Intersection::I2);
+    bool rejected = false;
+    try {
+        generate_s6(genes, registry, serial, &incompatible);
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    assert(rejected);
     assert(one.size() == 2 && three.size() == 2);
     for (size_t round = 0; round < one.size(); ++round) {
         assert(one[round].binary());
         assert(one[round].leaves.size() == registry.size());
         assert(cardinality(one[round].taxa()) == registry.size());
         assert(newick(one[round], registry) == newick(three[round], registry));
+        assert(newick(one[round], registry) == newick(reused[round], registry));
     }
     assert(newick(genes.front(), registry, true) == original);
     Config cross = serial;
@@ -180,7 +312,11 @@ void check_full_path() {
 int main() {
     check_deltas_and_colours();
     check_group_matrices();
-    check_full_path();
+    check_completion_streaming();
+    check_parallel_group_trees();
+    check_full_path(Intersection::I1);
+    check_full_path(Intersection::I2);
     std::cout << "S3 tests passed: insertion deltas, multicopy/polytomy colour scores, "
-                 "one-pass group matrix parity, >100-species rounds and CPU thread determinism\n";
+                 "one-pass group matrices, completion-join admission, bounded streaming, "
+                 "parallel group UPGMA, observation reuse, >100-species rounds and thread determinism\n";
 }

@@ -1,5 +1,74 @@
 # C++17 port validation
 
+## S3 candidate correction and efficiency, 2026-12-01
+
+S3 backbone proposal extraction now admits completion-added joins, exactly as
+native S2 does. Synthetic joins are candidate sources only; scoring still uses
+the original tagged genes. Java source and JNI backends were not changed.
+This is an intentional correction to native S3's earlier event-tag filter.
+
+The remaining changes preserve that corrected algorithm: one shared original
+observation table, bounded parallel restriction/hash preparation with stable
+merges, bounded completion/extraction/disposal of backbone DISCO components,
+batched focused CUDA queries with a lazy bounded species-to-partition cache,
+parallel independent group UPGMAs, and early graph/build-table cleanup. CPU
+placements evaluate independent queries on bounded workers; CUDA consumes
+batched queries. RNG decisions and group attachment stay in original order.
+I2 remains the default and retains indexed tuples, not per-clade bitsets.
+
+| Check | Result |
+|---|---|
+| Integrated CPU units | Core, S2 scopes/matrices, S3 and I2 units pass |
+| Existing Java comparisons | 33 cases, 0 failures; unchanged modes and small-S3 fallback |
+| Completion-corrected reference | 48/48 CPU 1/4-worker and strict-CUDA comparisons pass, for I1/I2, active/fallback S3, S1/S2 and exhaustive/cross-tree paths |
+| I1/I2 CLI suite | 192 comparisons, 0 failures; all modes, active S3, cross/exhaustive, score-only and selector/default rejection checks |
+| Utility/diagnostic suite | 11 groups pass, including output protection, fixed-tree scoring and unchanged Java utility comparisons |
+| CUDA units | Exact 64/128-bit weights, similarity/cross-tree, batched focus, duplicate/reordered queries, selected-cache replacement, 100/101/2000 taxa and forced 1 MiB nonresident staging pass |
+| Temporary alternatives | All eight standard CPU/CUDA executables rebuilt; 80/80 selector checks, 23 scope assertions and partition-DP CPU/CUDA oracle tests pass |
+| Final core ASan/UBSan | Final preparation/freeze code passes address/undefined-behavior checks; leak detection disabled |
+
+The corrected reference is a frozen pre-optimization build with only backbone
+`add_tree(guide, true)` changed to `add_tree(guide, false)`. This isolates the
+candidate correction from efficiency changes. The 48 comparisons check exact
+output Newick, candidate clades, final and optimization scores, every weight
+call's split count, final per-split weights and observation/cluster counts.
+Do not interpret these as a claim that active corrected S3 must equal the
+unchanged Java S6 filter on all inputs.
+
+The S3 white-box tests additionally compare streaming across 270 components
+with an independently collected corrected forest, and check exact serial vs
+parallel UPGMA node order, released matrices, original-only observations,
+shared-table validation and full-round worker determinism. CUDA tests compare
+focused counts with CPU for resident/staged/cache-replacement paths. NVIDIA
+Compute Sanitizer is not installed here; no CUDA memory-sanitizer run is claimed.
+
+Evidence: [corrected-reference comparisons](validation/s3-optimizations-20261201/reference-cpu-gpu/results.json),
+[I1/I2 CLI comparisons](validation/s3-optimizations-20261201/intersections/parity.json),
+[utility checks](validation/s3-optimizations-20261201/utilities/results.json),
+[final core sanitizer output](validation/s3-optimizations-20261201/sanitized-core.log),
+[temporary selector checks](validation/s3-efficiency-20261201/temporary/cpu-gpu-selectors/summary.json)
+and [temporary partition-DP CUDA checks](validation/s3-efficiency-20261201/temporary/partition-dp-final-gpu-tests.log).
+
+The [sequential real-input comparison](validation/s3-optimizations-20261201/benchmark/SUMMARY.md)
+uses all ten estimated-gene replicates of `sim200_dup1_loss1` and 2000-taxon R1.
+It records whole-command GNU-time wall time/peak RSS and sampled process GPU
+memory, with compilation and comparison outside the interval. The reference
+contains the same completion-node correction. Full per-run logs, binary/input
+hashes, resource samples, exact scores, RF and all-call split counts are retained.
+The reported reference timing was repeated after all compilation and testing
+had finished; earlier reference folders remain as `cpp-s3-reference-preliminary`.
+All eleven optimized runs match the corrected reference in rooted topology,
+exact final score, every backbone/final scored-split count and RF.
+
+| S3 I2 input | Reference wall s | Optimized wall s | Reference RSS MiB | Optimized RSS MiB | RF, both |
+|---|---:|---:|---:|---:|---:|
+| 200 taxa, estimated replicates 01–10, mean | 7.03 | 6.43 | 183.2 | 174.4 | 7.1212% |
+| 2000 taxa, R1 | 156.05 | 142.14 | 1212.9 | 1114.1 | 7.3574% |
+
+Sampled GPU peaks were effectively unchanged: about 108 MiB for the small
+runs and 266 MiB for R1. These are one sequential replay per input, not
+confidence intervals or a promise of the same speedup on other inputs.
+
 ## Current temporary executable rollout, 2026-11-30
 
 All eight standard temporary CPU/CUDA executables now expose `--intersection

@@ -559,6 +559,20 @@ void streamed_focus(bool gpu) {
                    "I2 bounded nonresident selected-cache staging differs from CPU");
         }
     }
+    const std::vector<Id> queries = {190000, 190050, 190000, 190099, 190098};
+    for (const auto &selected : {std::vector<Id>{1, 0, 190025, 190080},
+                                 std::vector<Id>{0, 1},
+                                 std::vector<Id>{190025, 0, 1, 190080}}) {
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            auto actual = device->focus_batch(queries, selected);
+            ensure(actual.size() == queries.size(), "I2 staged batch result count");
+            for (size_t i = 0; i < queries.size(); ++i) {
+                auto expected = cpu_focus(o, 200000, queries[i], selected);
+                ensure(actual[i].pair == expected.pair && actual[i].sister == expected.sister,
+                       "I2 staged batched slice/cache reuse differs from CPU");
+            }
+        }
+    }
     ensure(o.sets.arena.empty(), "nonresident I2 support converted to persistent masks");
     std::cout << "I2 bounded 1 MiB nonresident focused index/cache staging PASS\n";
 }

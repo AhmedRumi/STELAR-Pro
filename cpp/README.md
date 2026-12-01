@@ -180,14 +180,26 @@ Input/output aliases, hard links and derived-artifact collisions are rejected.
   missing-scope masks are independent of the selected scoring representation.
 - Original rooted/tagged genes alone supply scoring observations. Identical
   observed partitions retain their frequency; identical candidates score once.
+- s3 constructs those original observations once and shares them between
+  placement/NNI support and final DP. Independent families are restricted and
+  prepared on bounded workers; canonical insertion still follows input order.
+  Construction-only hash tables are freed after their last consumer, while
+  immutable membership indexes survive through scoring and reconstruction.
 - Independent families, pair-owned matrix rows, completion batches and CPU
   split scores use a persistent bounded worker pool. Nested work uses a serial
   inner path; exceptions propagate to the caller without pool starvation.
 - s2 completes bounded component batches, interns their candidates and destroys
   their node arrays immediately. No completed-tree exemplar forest survives.
 - s3 reuses its compact **uncompleted** DISCO pool across rounds. Backbone
-  temporaries die before placements. Partition matrices accumulate directly in
-  one component traversal, without materializing every restricted group tree.
+  candidates include synthetic completion joins, using the same proposal-node
+  rule as s2. After constructing observed similarity, it completes 64–256
+  restricted components at a time, extracts candidates and releases their node
+  graphs. Backbone temporaries die before placements. Partition matrices
+  accumulate directly in one component traversal, without materializing every
+  restricted group tree. Independent partition UPGMAs use private trees and
+  bounded workers, then attach in deterministic edge order. Each source matrix
+  is freed when its tree is built. The worker count uses a conservative 256 MiB
+  aggregate scratch estimate; a single oversized group is still allowed to run.
   All guide-support state dies before final inference.
 - Similarity uses a packed double triangle. Completion ranks currently use
   32-bit IDs (4n² bytes), not Java's narrower rank representation. This is an
@@ -207,8 +219,12 @@ Input/output aliases, hard links and derived-artifact collisions are rejected.
   Cross-tree canonical keys and their shared indexed forest must fit the checked
   resident-device budget; the full transition output is never allocated on GPU.
 - Focused s3 support uses selected-backbone slices, resident or bounded staged
-  observations, and reused scratch. I2 caches byte membership only for selected
-  backbone species, not global per-clade masks. No n³ triplet tensor is allocated.
+  observations, and reused scratch. Fixed-backbone placements batch at most
+  eight queries with a 16 MiB output target; results and RNG ties are consumed
+  in original taxon order. CUDA reuses selected-species uploads and a bounded
+  lazy species-to-partition posting cache, rather than allocating a global dense
+  index. I2 caches byte membership only for selected backbone species, not
+  global per-clade masks. No n³ triplet tensor is allocated.
   I1 CUDA cross-tree lookup confirms exact subset/residual masks;
   I2 verifies the same set relation through occurrence indexes.
   CUDA allocations, launches and copies are checked; buffers are released by
@@ -235,8 +251,11 @@ python3 cpp/test/check_intersection_cli.py --native cpp/bin/stelar-pro-cpp-cpu \
   --gpu cpp/bin/stelar-pro-cpp --output cpp/validation/intersections
 python3 cpp/test/check_cli_utilities.py --native cpp/bin/stelar-pro-cpp \
   --java-classes cpp/validation/cli/java-classes --work cpp/validation/utilities --gpu
-python3 cpp/test/check_s6_reference.py --native cpp/bin/stelar-pro-cpp \
-  --java-classes cpp/validation/cli/java-classes --work cpp/validation/s3 --gpu
+# Requires the frozen completion-corrected reference retained by this task:
+python3 cpp/test/check_s3_optimized_reference.py \
+  --reference cpp/validation/s3-optimizations-20261201/before/bin/stelar-corrected-cpu \
+  --native cpp/bin/stelar-pro-cpp-cpu --gpu cpp/bin/stelar-pro-cpp \
+  --output cpp/validation/s3-corrected
 ```
 
 Java comparison helpers compile into test output directories, never over the
@@ -244,6 +263,9 @@ production Java build. Test fixtures, commands, logs and JSON results are
 retained by the integration harnesses. Executables and generated validation
 artifacts are local build products and excluded from Git.
 
-The latest [I2 validation record](VALIDATION.md#i2-default-validation-2026-11-30)
-separates indexed-backend correctness checks from historical I1 performance
-measurements. I2 is not claimed to be faster than I1 on every dataset.
+The [validation record](VALIDATION.md) separates indexed-backend correctness
+checks from historical I1 performance measurements. The completion-node fix
+deliberately changes native s3's candidate construction; compare subsequent
+optimizations against the completion-corrected reference, not unchanged Java
+S6 where this earlier filtering differs. I2 is not claimed to be faster than
+I1 on every dataset.

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cuda_runtime.h>
 #include <numeric>
+#include <queue>
 #include <sstream>
 
 namespace stelar {
@@ -27,6 +28,11 @@ size_t multiply_size(size_t a, size_t b) {
     if (b && a > std::numeric_limits<size_t>::max() / b)
         throw std::length_error("CUDA array size overflow");
     return a * b;
+}
+size_t add_size(size_t a, size_t b) {
+    if (b > std::numeric_limits<size_t>::max() - a)
+        throw std::length_error("CUDA array size overflow");
+    return a + b;
 }
 template <class T> class DeviceArray {
     T *ptr_ = nullptr;
@@ -156,6 +162,15 @@ struct DeviceObservations {
     DeviceArray<U64> bits;
     DeviceArray<Id> children;
     DeviceArray<GPart> parts;
+    size_t bytes() const {
+        return sets.bytes() + bits.bytes() + children.bytes() + parts.bytes();
+    }
+    void release() {
+        sets.release();
+        bits.release();
+        children.release();
+        parts.release();
+    }
     void upload(const PackedObservations &p) {
         sets.upload(p.sets);
         bits.upload(p.bits);
@@ -935,11 +950,16 @@ __device__ void add_focus_partition(const GPart p, const Id *children, const U64
 }
 __global__ void focus_kernel(const GSet *sets, const U64 *bits, const Id *children,
                              const GPart *parts, size_t count, const U64 *selected,
-                             const Id *selected_ids, uint32_t words, uint32_t m, Id x,
+                             const Id *selected_ids, uint32_t words, uint32_t m, const Id *queries,
+                             const U64 *query_masks,
                              U64 *output) {
     size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (at >= count)
         return;
+    if (query_masks && !(query_masks[at] & (1ULL << blockIdx.y)))
+        return;
+    Id x = queries[blockIdx.y];
+    output += size_t(blockIdx.y) * 2 * size_t(m) * m;
     GPart p = parts[at];
     for (uint32_t side = 0; side < p.children; ++side)
         if (has(bits, sets[children[p.offset + side]], x))
@@ -1153,10 +1173,15 @@ __global__ void indexed_select_kernel(IndexedView v, size_t sets, const Id *sele
 }
 __global__ void indexed_focus_kernel(IndexedView v, const Id *children, const GPart *parts,
                                      size_t count, const uint8_t *membership,
-                                     const Id *selected, uint32_t m, Id x, U64 *output) {
+                                     const Id *selected, uint32_t m, const Id *queries,
+                                     const U64 *query_masks, U64 *output) {
     size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (at >= count)
         return;
+    if (query_masks && !(query_masks[at] & (1ULL << blockIdx.y)))
+        return;
+    Id x = queries[blockIdx.y];
+    output += size_t(blockIdx.y) * 2 * size_t(m) * m;
     GPart p = parts[at];
     for (uint32_t side = 0; side < p.children; ++side) {
         Id xs = children[p.offset + side];
@@ -1183,22 +1208,172 @@ __global__ void indexed_focus_kernel(IndexedView v, const Id *children, const GP
         }
     }
 }
+// Only queried species have posting rows. Cached postings use at most 16 MiB;
+// one batch's union uses at most 8 MiB, leaving growth/metadata room inside a
+// 32 MiB host-index quota. No O(n * partitions) index is built.
+// A missing row is populated by one shared partition pass for the entire batch.
+// If its postings cannot fit, the batch still makes just one partition pass
+// while packing relevant stages. Complete cached rows survive backbone rounds.
+class FocusPartitionRows {
+    static constexpr size_t cache_limit = size_t(16) << 20;
+    static constexpr size_t union_limit = size_t(8) << 20;
+    static constexpr size_t row_overhead = 128;
+    std::unordered_map<Id, std::vector<Id>> rows_;
+    size_t bytes_ = 0;
+
+  public:
+    size_t scans = 0, hits = 0;
+    bool gather(const Observations &obs, const std::vector<Id> &queries,
+                std::vector<Id> &parts, std::vector<U64> &masks) {
+        parts.clear();
+        masks.clear();
+        if (obs.partitions.size() >= none)
+            return false;
+        std::vector<Id> missing;
+        for (Id x : queries) {
+            if (rows_.count(x))
+                ++hits;
+            else if (std::find(missing.begin(), missing.end(), x) == missing.end())
+                missing.push_back(x);
+        }
+        if (!missing.empty()) {
+            std::vector<std::vector<Id>> pending(missing.size());
+            size_t working = add_size(bytes_, multiply_size(missing.size(), row_overhead));
+            if (working > cache_limit)
+                return false;
+            ++scans;
+            for (size_t i = 0; i < obs.partitions.size(); ++i) {
+                const auto &p = obs.partitions[i];
+                for (size_t row = 0; row < missing.size(); ++row) {
+                    bool relevant = false;
+                    for (uint32_t j = 0; j < p.children && !relevant; ++j)
+                        relevant = obs.sets.contains(obs.child_sets[p.offset + j], missing[row]);
+                    if (!relevant)
+                        continue;
+                    auto &values = pending[row];
+                    if (values.size() == values.capacity()) {
+                        size_t target = std::max(size_t(16), values.capacity() * 2);
+                        size_t extra = multiply_size(target - values.capacity(), sizeof(Id));
+                        if (extra > cache_limit - working)
+                            return false;
+                        values.reserve(target);
+                        working += extra;
+                    }
+                    values.push_back(static_cast<Id>(i));
+                }
+            }
+            for (size_t row = 0; row < missing.size(); ++row)
+                rows_.emplace(missing[row], std::move(pending[row]));
+            bytes_ = working;
+        }
+        // Sorted postings merge without concatenating duplicate memberships.
+        using Entry = std::pair<Id, size_t>;
+        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> heap;
+        std::vector<const std::vector<Id> *> lists;
+        std::vector<U64> query_masks;
+        for (size_t q = 0; q < queries.size(); ++q) {
+            Id x = queries[q];
+            const auto *row = &rows_.at(x);
+            auto found = std::find(lists.begin(), lists.end(), row);
+            if (found == lists.end()) {
+                lists.push_back(row);
+                query_masks.push_back(U64(1) << q);
+            } else
+                query_masks[size_t(found - lists.begin())] |= U64(1) << q;
+        }
+        std::vector<size_t> positions(lists.size(), 0);
+        for (size_t row = 0; row < lists.size(); ++row)
+            if (!lists[row]->empty())
+                heap.emplace((*lists[row])[0], row);
+        while (!heap.empty()) {
+            const auto entry = heap.top();
+            heap.pop();
+            if (parts.empty() || parts.back() != entry.first) {
+                if (parts.size() == parts.capacity()) {
+                    size_t target = std::max(size_t(16), parts.capacity() * 2);
+                    if (multiply_size(target, sizeof(Id) + sizeof(U64)) > union_limit) {
+                        std::vector<Id>().swap(parts);
+                        std::vector<U64>().swap(masks);
+                        return false;
+                    }
+                    parts.reserve(target);
+                    masks.reserve(target);
+                }
+                parts.push_back(entry.first);
+                masks.push_back(query_masks[entry.second]);
+            } else {
+                masks.back() |= query_masks[entry.second];
+            }
+            size_t row = entry.second;
+            if (++positions[row] < lists[row]->size())
+                heap.emplace((*lists[row])[positions[row]], row);
+        }
+        return true;
+    }
+};
+void validate_focus_batch(size_t n, const std::vector<Id> &queries,
+                          const std::vector<Id> &selected) {
+    if (selected.size() > UINT32_MAX)
+        throw std::length_error("too many selected focus species");
+    std::vector<Id> sorted = selected;
+    std::sort(sorted.begin(), sorted.end());
+    if ((!sorted.empty() && sorted.back() >= n) ||
+        std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
+        throw std::invalid_argument("invalid or repeated selected focus species");
+    for (Id x : queries) {
+        if (x >= n)
+            throw std::out_of_range("focused taxon outside registry");
+        if (std::binary_search(sorted.begin(), sorted.end(), x))
+            throw std::invalid_argument("focused species is also selected");
+    }
+}
+size_t focus_tile_size(size_t queries, size_t bytes, size_t allowed) {
+    if (bytes > allowed / 2)
+        throw std::runtime_error("focused support exceeds CUDA cap; reduce backbone size or raise cap");
+    // Bound both device output and its temporary download. The API caller also
+    // bounds the returned slices; arbitrarily long input is tiled internally.
+    size_t quota = std::min(size_t(16) << 20, allowed / 4);
+    return std::min(queries, std::min(size_t(64), std::max(size_t(1), quota / bytes)));
+}
+std::vector<Focus> empty_focus_batch(size_t n, const std::vector<Id> &queries,
+                                    const std::vector<Id> &selected) {
+    std::vector<Focus> result(queries.size());
+    for (auto &f : result) {
+        f.n = n;
+        f.selected = selected;
+    }
+    return result;
+}
+void append_focus_answers(std::vector<Focus> &answers, size_t n,
+                           const std::vector<Id> &selected, const std::vector<U64> &host,
+                           size_t count, size_t cells) {
+    for (size_t i = 0; i < count; ++i) {
+        Focus f;
+        f.n = n;
+        f.selected = selected;
+        const auto *begin = host.data() + i * 2 * cells;
+        f.pair.assign(begin, begin + cells);
+        f.sister.assign(begin + cells, begin + 2 * cells);
+        answers.push_back(std::move(f));
+    }
+}
 class IndexedCudaFocus final : public CudaFocus {
     const Observations &observations_;
     size_t n_;
     Config config_;
     DeviceIndexed device_;
     DeviceArray<Id> selected_ids_;
+    DeviceArray<Id> queries_;
     DeviceArray<uint8_t> membership_;
-    DeviceArray<U64> output_;
-    std::vector<Id> selected_cache_;
+    DeviceArray<U64> output_, query_masks_;
+    std::vector<Id> selected_cache_, selected_ids_cache_;
     std::vector<U64> host_;
     bool resident_ = false;
     size_t resident_sets_ = 0;
     size_t capacity_ = 0;
+    FocusPartitionRows rows_;
     std::mutex mutex_;
     void prepare_selected(const std::vector<Id> &selected, size_t count) {
-        selected_ids_.upload(selected);
         size_t total = multiply_size(count, selected.size());
         membership_.reserve(total);
         if (total) {
@@ -1210,14 +1385,18 @@ class IndexedCudaFocus final : public CudaFocus {
             check(cudaGetLastError(), "prepare I2 selected species membership");
         }
     }
-    void launch(size_t count, Id x, uint32_t m) {
+    void launch(size_t count, size_t queries, uint32_t m, bool masks = false) {
         if (!count)
             return;
-        indexed_focus_kernel<<<static_cast<unsigned>((count + block_size - 1) / block_size),
+        size_t blocks = (count + block_size - 1) / block_size;
+        if (blocks > UINT32_MAX)
+            throw std::length_error("I2 focus exceeds CUDA launch range");
+        indexed_focus_kernel<<<dim3(static_cast<unsigned>(blocks), unsigned(queries)),
                                block_size>>>(device_.view(), device_.children.data(),
                                              device_.parts.data(), count, membership_.data(),
-                                             selected_ids_.data(), m, x, output_.data());
-        check(cudaGetLastError(), "launch I2 focused triplet support");
+                                             selected_ids_.data(), m, queries_.data(),
+                                             masks ? query_masks_.data() : nullptr, output_.data());
+        check(cudaGetLastError(), "launch batched I2 focused triplet support");
     }
 
   public:
@@ -1240,63 +1419,67 @@ class IndexedCudaFocus final : public CudaFocus {
         resident_ = true;
     }
     Focus focus(Id x, const std::vector<Id> &selected) override {
+        return std::move(focus_batch({x}, selected).front());
+    }
+    std::vector<Focus> focus_batch(const std::vector<Id> &queries,
+                                  const std::vector<Id> &selected) override {
         std::lock_guard<std::mutex> guard(mutex_);
-        if (x >= n_)
-            throw std::out_of_range("focused taxon outside registry");
-        Focus answer;
-        answer.n = n_;
-        answer.selected = selected;
+        if (queries.empty())
+            return {};
+        validate_focus_batch(n_, queries, selected);
         size_t m = selected.size(), cells = multiply_size(m, m);
-        answer.pair.resize(cells);
-        answer.sister.resize(cells);
         if (!m)
-            return answer;
-        std::vector<uint8_t> seen(n_);
-        for (Id id : selected) {
-            if (id >= n_ || id == x || seen[id])
-                throw std::invalid_argument("invalid or repeated selected focus species");
-            seen[id] = 1;
-        }
+            return empty_focus_batch(n_, queries, selected);
         size_t allowed = std::min(capacity_, budget(config_) + output_.bytes() +
                                                membership_.bytes() + selected_ids_.bytes() +
-                                               device_.bytes());
-        size_t output_bytes = multiply_size(cells, 2 * sizeof(U64));
-        if (output_bytes > allowed / 2)
-            throw std::runtime_error("I2 focused support exceeds CUDA memory cap");
-        // Drop superseded capacity before allocating the replacement output.
-        // Otherwise a large old selected cache can briefly coexist with a
-        // larger new output even though either query fits the combined quota.
-        if (!resident_) {
-            device_.release();
+                                               device_.bytes() + queries_.bytes() + query_masks_.bytes());
+        size_t one_output = multiply_size(cells, 2 * sizeof(U64));
+        size_t tile = focus_tile_size(queries.size(), one_output, allowed);
+        size_t output_bytes = multiply_size(tile, one_output);
+        size_t selected_bytes = multiply_size(m, sizeof(Id));
+        size_t query_bytes = multiply_size(tile, sizeof(Id));
+        if (selected_cache_ != selected)
             membership_.release();
-            selected_ids_.release();
-        } else if (selected_cache_ != selected) {
-            membership_.release();
-            selected_ids_.release();
+        if (selected_ids_cache_ != selected) {
+            if (selected_ids_.bytes() != selected_bytes)
+                selected_ids_.release();
+            selected_ids_.upload(selected);
+            selected_ids_cache_ = selected;
         }
+        if (queries_.bytes() != query_bytes)
+            queries_.release();
+        queries_.reserve(tile);
         if (output_.bytes() != output_bytes)
             output_.release();
-        output_.clear(2 * cells);
-        size_t selected_bytes = multiply_size(m, sizeof(Id));
-        if (resident_ && device_.bytes() + output_bytes + selected_bytes +
-                             multiply_size(resident_sets_, m) <= allowed) {
+        bool full = resident_ && add_size(add_size(device_.bytes(), output_bytes),
+                             add_size(add_size(selected_bytes, query_bytes),
+                                      multiply_size(resident_sets_, m))) <= allowed;
+        if (full) {
             if (selected_cache_ != selected) {
                 prepare_selected(selected, resident_sets_);
                 selected_cache_ = selected;
             }
-            launch(observations_.partitions.size(), x, m);
         } else {
-            // Once a resident index is replaced by a stage, never reuse its
-            // old cache metadata on a later query.
             resident_ = false;
             selected_cache_.clear();
             device_.release();
             membership_.release();
-            selected_ids_.release();
-            if (output_bytes + selected_bytes >= allowed)
+        }
+        std::vector<Focus> answers;
+        answers.reserve(queries.size());
+        for (size_t begin = 0; begin < queries.size(); begin += tile) {
+            size_t count = std::min(tile, queries.size() - begin);
+            queries_.upload(queries.data() + begin, count);
+            output_.clear(multiply_size(count, 2 * cells));
+            if (full) {
+                launch(observations_.partitions.size(), count, m);
+            } else {
+            size_t fixed = add_size(output_bytes, add_size(selected_bytes, query_bytes));
+            if (fixed >= allowed)
                 throw std::runtime_error("I2 focused output exceeds available CUDA cap");
-            size_t stage_limit = (allowed - output_bytes - selected_bytes) * 2 / 3;
+            size_t stage_limit = (allowed - fixed) * 2 / 3;
             PackedIndexed p;
+            std::vector<U64> stage_masks;
             auto consume = [&] {
                 if (p.parts.empty())
                     return;
@@ -1305,40 +1488,68 @@ class IndexedCudaFocus final : public CudaFocus {
                 // separate device array beyond the combined memory quota.
                 device_.release();
                 membership_.release();
+                query_masks_.release();
                 device_.upload(p);
                 prepare_selected(selected, p.sets.size());
-                launch(p.parts.size(), x, m);
+                query_masks_.upload(stage_masks);
+                launch(p.parts.size(), count, m, true);
                 // Kernel reads the uploaded device data; host storage can be
                 // discarded before the next upload synchronizes that stream.
                 p = PackedIndexed();
+                stage_masks.clear();
             };
-            for (size_t i = 0; i < observations_.partitions.size(); ++i) {
+            std::vector<Id> batch(queries.begin() + begin, queries.begin() + begin + count), parts;
+            std::vector<U64> masks;
+            bool indexed = rows_.gather(observations_, batch, parts, masks);
+            auto append = [&](size_t i, U64 mask) {
                 const auto &part = observations_.partitions[i];
-                bool relevant = false;
-                for (uint32_t j = 0; j < part.children && !relevant; ++j)
-                    relevant = observations_.sets.contains(
-                        observations_.child_sets[part.offset + j], x);
-                if (!relevant)
-                    continue;
-                size_t extra = p.extra_part_bytes(observations_, i) +
-                               part.children * m * sizeof(uint8_t);
+                size_t extra = add_size(p.extra_part_bytes(observations_, i),
+                                       add_size(multiply_size(part.children, m), sizeof(U64)));
                 if (extra > stage_limit)
                     throw std::runtime_error("one I2 focused partition exceeds staging cap");
-                if (!p.parts.empty() && p.bytes() + p.sets.size() * m + extra > stage_limit) {
+                if (!p.parts.empty() && add_size(add_size(p.bytes(),
+                                       add_size(multiply_size(p.sets.size(), m),
+                                                multiply_size(stage_masks.size(), sizeof(U64)))), extra) > stage_limit) {
                     consume();
-                    extra = p.extra_part_bytes(observations_, i) + part.children * m;
+                    extra = add_size(p.extra_part_bytes(observations_, i),
+                                     add_size(multiply_size(part.children, m), sizeof(U64)));
                     if (extra > stage_limit)
                         throw std::runtime_error("one I2 focused partition exceeds staging cap");
                 }
                 p.append_part(observations_, i);
+                stage_masks.push_back(mask);
+            };
+            if (indexed) {
+                for (size_t i = 0; i < parts.size(); ++i)
+                    append(parts[i], masks[i]);
+            } else {
+                for (size_t i = 0; i < observations_.partitions.size(); ++i) {
+                    const auto &part = observations_.partitions[i];
+                    U64 mask = 0;
+                    for (size_t q = 0; q < batch.size(); ++q) {
+                        bool relevant = false;
+                        for (uint32_t j = 0; j < part.children && !relevant; ++j)
+                            relevant = observations_.sets.contains(
+                                observations_.child_sets[part.offset + j], batch[q]);
+                        if (relevant)
+                            mask |= U64(1) << q;
+                    }
+                    if (mask)
+                        append(i, mask);
+                }
             }
             consume();
+            if (config_.verbosity > 1)
+                log(config_, "CUDA I2 focus batch: " + std::to_string(count) +
+                             " species, posting scans=" + std::to_string(rows_.scans) +
+                             ", cache hits=" + std::to_string(rows_.hits) +
+                             (indexed ? ", indexed union" : ", bounded shared scan"));
+            }
+            host_.resize(multiply_size(count, 2 * cells));
+            output_.download(host_.data(), host_.size());
+            append_focus_answers(answers, n_, selected, host_, count, cells);
         }
-        host_.resize(cells * 2);
-        output_.download(host_.data(), host_.size());
-        std::copy_n(host_.data(), cells, answer.pair.data());
-        std::copy_n(host_.data() + cells, cells, answer.sister.data());
-        return answer;
+        return answers;
     }
 };
 class CudaFocusImpl final : public CudaFocus {
@@ -1347,13 +1558,14 @@ class CudaFocusImpl final : public CudaFocus {
     Config config_;
     bool resident_;
     DeviceObservations device_;
-    DeviceArray<Id> selected_ids_;
-    DeviceArray<U64> selected_bits_, output_;
-    std::vector<Id> selected_cache_;
+    DeviceArray<Id> selected_ids_, queries_;
+    DeviceArray<U64> selected_bits_, output_, query_masks_;
+    std::vector<Id> selected_cache_, selected_ids_cache_;
     std::vector<U64> host_;
+    size_t capacity_ = 0;
+    FocusPartitionRows rows_;
     std::mutex mutex_;
     void prepare_selected(const std::vector<Id> &selected, size_t set_count, uint32_t words) {
-        selected_ids_.upload(selected);
         selected_bits_.reserve(multiply_size(set_count, words));
         size_t total = multiply_size(set_count, words);
         if (total) {
@@ -1364,14 +1576,18 @@ class CudaFocusImpl final : public CudaFocus {
             check(cudaGetLastError(), "prepare selected species bitsets");
         }
     }
-    void launch(size_t partitions, Id x, uint32_t words, uint32_t m) {
+    void launch(size_t partitions, size_t queries, uint32_t words, uint32_t m, bool masks = false) {
         if (!partitions)
             return;
-        focus_kernel<<<static_cast<unsigned>((partitions + block_size - 1) / block_size),
+        size_t blocks = (partitions + block_size - 1) / block_size;
+        if (blocks > UINT32_MAX)
+            throw std::length_error("focus exceeds CUDA launch range");
+        focus_kernel<<<dim3(static_cast<unsigned>(blocks), unsigned(queries)),
                        block_size>>>(
             device_.sets.data(), device_.bits.data(), device_.children.data(), device_.parts.data(),
-            partitions, selected_bits_.data(), selected_ids_.data(), words, m, x, output_.data());
-        check(cudaGetLastError(), "launch focused triplet support");
+            partitions, selected_bits_.data(), selected_ids_.data(), words, m, queries_.data(),
+            masks ? query_masks_.data() : nullptr, output_.data());
+        check(cudaGetLastError(), "launch batched focused triplet support");
     }
 
   public:
@@ -1379,104 +1595,160 @@ class CudaFocusImpl final : public CudaFocus {
         : observations_(o), n_(n), config_(c), resident_(false) {
         // Keep space for a selected backbone and focused output when deciding
         // whether the original packed observations can remain on the device.
-        resident_ = resident_bytes(o) < budget(c, c.gpu_treewalk_cap_mb) / 2;
+        capacity_ = budget(c, c.gpu_treewalk_cap_mb);
+        resident_ = resident_bytes(o) < capacity_ / 2;
         if (resident_)
             device_.upload_whole(o);
     }
     Focus focus(Id x, const std::vector<Id> &selected) override {
+        return std::move(focus_batch({x}, selected).front());
+    }
+    std::vector<Focus> focus_batch(const std::vector<Id> &queries,
+                                  const std::vector<Id> &selected) override {
         std::lock_guard<std::mutex> guard(mutex_);
-        if (x >= n_)
-            throw std::out_of_range("focused taxon outside registry");
-        Focus answer;
-        answer.n = n_;
-        answer.selected = selected;
+        if (queries.empty())
+            return {};
+        validate_focus_batch(n_, queries, selected);
         size_t m = selected.size();
         size_t cells = multiply_size(m, m);
-        answer.pair.resize(cells);
-        answer.sister.resize(cells);
         if (!m)
-            return answer;
-        std::vector<uint8_t> seen(n_);
-        for (Id id : selected) {
-            if (id >= n_ || id == x || seen[id])
-                throw std::invalid_argument("invalid or repeated selected focus species");
-            seen[id] = 1;
-        }
-        size_t bytes = multiply_size(cells, 2 * sizeof(U64)),
-               allowed = budget(config_, config_.gpu_treewalk_cap_mb);
-        if (bytes > allowed / 2)
-            throw std::runtime_error(
-                "focused support exceeds CUDA cap; reduce backbone size or raise cap");
+            return empty_focus_batch(n_, queries, selected);
+        size_t allowed = std::min(capacity_, budget(config_) + output_.bytes() +
+                                      selected_bits_.bytes() + selected_ids_.bytes() +
+                                      queries_.bytes() + device_.bytes() + query_masks_.bytes());
+        size_t one_output = multiply_size(cells, 2 * sizeof(U64));
+        size_t tile = focus_tile_size(queries.size(), one_output, allowed);
+        size_t output_bytes = multiply_size(tile, one_output);
+        size_t selected_bytes = multiply_size(m, sizeof(Id));
+        size_t query_bytes = multiply_size(tile, sizeof(Id));
         uint32_t words = (m + 63) / 64;
-        output_.clear(cells * 2);
-        if (resident_) {
+        if (selected_cache_ != selected)
+            selected_bits_.release();
+        if (selected_ids_cache_ != selected) {
+            if (selected_ids_.bytes() != selected_bytes)
+                selected_ids_.release();
+            selected_ids_.upload(selected);
+            selected_ids_cache_ = selected;
+        }
+        if (queries_.bytes() != query_bytes)
+            queries_.release();
+        queries_.reserve(tile);
+        if (output_.bytes() != output_bytes)
+            output_.release();
+        size_t cache = multiply_size(observations_.sets.records.size(), words * sizeof(U64));
+        bool full = resident_ && add_size(add_size(device_.bytes(), output_bytes),
+                                   add_size(cache, add_size(selected_bytes, query_bytes))) <= allowed;
+        if (full) {
             if (selected_cache_ != selected) {
-                size_t cache =
-                    multiply_size(observations_.sets.records.size(), words * sizeof(U64));
-                if (cache > allowed / 2)
-                    throw std::runtime_error("selected focus cache exceeds CUDA cap");
                 prepare_selected(selected, observations_.sets.records.size(), words);
                 selected_cache_ = selected;
             }
-            launch(observations_.partitions.size(), x, words, m);
         } else {
-            // Compact only relevant original partitions, in bounded chunks.
-            // The species sets preserve every multiplicity through frequency.
-            const size_t stage_limit = allowed / 2;
-            size_t begin = 0, used = 0;
-            auto consume = [&](size_t lo, size_t hi) {
-                if (lo == hi)
+            resident_ = false;
+            selected_cache_.clear();
+            device_.release();
+            selected_bits_.release();
+        }
+        std::vector<Focus> answers;
+        answers.reserve(queries.size());
+        for (size_t begin = 0; begin < queries.size(); begin += tile) {
+            size_t count = std::min(tile, queries.size() - begin);
+            queries_.upload(queries.data() + begin, count);
+            output_.clear(multiply_size(count, 2 * cells));
+            if (full) {
+                launch(observations_.partitions.size(), count, words, m);
+            } else {
+            size_t fixed = add_size(output_bytes, add_size(selected_bytes, query_bytes));
+            if (fixed >= allowed)
+                throw std::runtime_error("focused output exceeds available CUDA cap");
+            size_t stage_limit = (allowed - fixed) * 2 / 3;
+            PackedObservations p;
+            std::vector<U64> stage_masks;
+            std::unordered_map<Id, Id> mapping;
+            size_t used = 0;
+            auto consume = [&] {
+                if (p.parts.empty())
                     return;
-                Observations filtered;
-                for (size_t i = lo; i < hi; ++i) {
-                    const auto &part = observations_.partitions[i];
-                    bool relevant = false;
-                    for (uint32_t j = 0; j < part.children && !relevant; ++j) {
-                        Id s = observations_.child_sets[part.offset + j];
-                        const auto &r = observations_.sets.records[s];
-                        relevant = (x >> 6) < r.words &&
-                                   ((observations_.sets.data(s)[x >> 6] >> (x & 63)) & 1);
-                    }
-                    if (!relevant)
-                        continue;
-                    Observation p{filtered.child_sets.size(), part.children, part.frequency};
-                    for (uint32_t j = 0; j < part.children; ++j) {
-                        Id s = observations_.child_sets[part.offset + j];
-                        filtered.child_sets.push_back(
-                            filtered.sets.intern(observations_.sets.bits(s)));
-                    }
-                    filtered.partitions.push_back(p);
-                }
-                if (filtered.partitions.empty())
-                    return;
-                device_.upload_whole(filtered);
-                prepare_selected(selected, filtered.sets.records.size(), words);
-                launch(filtered.partitions.size(), x, words, m);
+                device_.release();
+                selected_bits_.release();
+                query_masks_.release();
+                device_.upload(p);
+                prepare_selected(selected, p.sets.size(), words);
+                query_masks_.upload(stage_masks);
+                launch(p.parts.size(), count, words, m, true);
+                p = PackedObservations();
+                mapping.clear();
+                stage_masks.clear();
+                used = 0;
             };
-            for (size_t i = 0; i < observations_.partitions.size(); ++i) {
-                const auto &p = observations_.partitions[i];
-                size_t need =
-                    sizeof(GPart) + p.children * (sizeof(Id) + sizeof(GSet) + words * sizeof(U64));
-                for (uint32_t j = 0; j < p.children; ++j)
-                    need +=
-                        observations_.sets.records[observations_.child_sets[p.offset + j]].words *
-                        sizeof(U64);
+            std::vector<Id> batch(queries.begin() + begin, queries.begin() + begin + count), parts;
+            std::vector<U64> masks;
+            bool indexed = rows_.gather(observations_, batch, parts, masks);
+            auto append = [&](size_t i, U64 mask) {
+                const auto &part = observations_.partitions[i];
+                // Conservative size accounting also includes the selected-set
+                // cache; canonical source sets are packed just once per stage.
+                size_t need = add_size(sizeof(GPart) + sizeof(U64), multiply_size(part.children,
+                                   sizeof(Id) + sizeof(GSet) + words * sizeof(U64)));
+                for (uint32_t j = 0; j < part.children; ++j)
+                    need = add_size(need, multiply_size(
+                        observations_.sets.records[observations_.child_sets[part.offset + j]].words,
+                        sizeof(U64)));
                 if (need > stage_limit)
                     throw std::runtime_error("one focused partition exceeds CUDA staging budget");
-                if (used && need > stage_limit - used) {
-                    consume(begin, i);
-                    begin = i;
-                    used = 0;
-                }
+                if (used && need > stage_limit - used)
+                    consume();
                 used += need;
+                p.parts.push_back({p.children.size(), part.children, part.frequency});
+                stage_masks.push_back(mask);
+                for (uint32_t j = 0; j < part.children; ++j) {
+                    Id id = observations_.child_sets[part.offset + j];
+                    auto found = mapping.find(id);
+                    if (found == mapping.end()) {
+                        if (p.sets.size() >= none)
+                            throw std::length_error("too many focused CUDA sets");
+                        Id local = static_cast<Id>(p.sets.size());
+                        mapping.emplace(id, local);
+                        const auto &r = observations_.sets.records[id];
+                        p.sets.push_back({p.bits.size(), r.words, r.count});
+                        const auto *bits = observations_.sets.data(id);
+                        p.bits.insert(p.bits.end(), bits, bits + r.words);
+                        p.children.push_back(local);
+                    } else
+                        p.children.push_back(found->second);
+                }
+            };
+            if (indexed) {
+                for (size_t i = 0; i < parts.size(); ++i)
+                    append(parts[i], masks[i]);
+            } else {
+                for (size_t i = 0; i < observations_.partitions.size(); ++i) {
+                    const auto &part = observations_.partitions[i];
+                    U64 mask = 0;
+                    for (size_t q = 0; q < batch.size(); ++q) {
+                        bool relevant = false;
+                        for (uint32_t j = 0; j < part.children && !relevant; ++j)
+                            relevant = observations_.sets.contains(
+                                observations_.child_sets[part.offset + j], batch[q]);
+                        if (relevant)
+                            mask |= U64(1) << q;
+                    }
+                    if (mask)
+                        append(i, mask);
+                }
             }
-            consume(begin, observations_.partitions.size());
+            consume();
+            if (config_.verbosity > 1)
+                log(config_, "CUDA I1 focus batch: " + std::to_string(count) +
+                             " species, posting scans=" + std::to_string(rows_.scans) +
+                             ", cache hits=" + std::to_string(rows_.hits) +
+                             (indexed ? ", indexed union" : ", bounded shared scan"));
+            }
+            host_.resize(multiply_size(count, 2 * cells));
+            output_.download(host_.data(), host_.size());
+            append_focus_answers(answers, n_, selected, host_, count, cells);
         }
-        host_.resize(cells * 2);
-        output_.download(host_.data(), host_.size());
-        std::copy_n(host_.data(), cells, answer.pair.data());
-        std::copy_n(host_.data() + cells, cells, answer.sister.data());
-        return answer;
+        return answers;
     }
 };
 } // namespace

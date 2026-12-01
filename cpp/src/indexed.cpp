@@ -287,6 +287,8 @@ bool SetPool::equal_indexed(Id id, const IndexedTree &tree,
 Id SetPool::intern_indexed(const std::shared_ptr<const IndexedTree> &tree,
                            const RangeSpan *raw, size_t count, bool complement,
                            const SetFingerprint &hash) {
+    if (frozen_)
+        throw std::logic_error("Cannot intern species sets after freeze");
     SpanView spans{raw, count};
     if (!indexed())
         throw std::invalid_argument("Range interning needs intersection I2");
@@ -350,6 +352,8 @@ Id SetPool::intern_ranges(const std::shared_ptr<const IndexedTree> &tree,
     return intern_indexed(tree, spans.data(), spans.size(), complement, hash);
 }
 Id SetPool::find_indexed_members(const std::vector<Id> &taxa) const {
+    if (frozen_)
+        throw std::logic_error("Set lookup table was released by freeze");
     if (slots.empty())
         return none;
     SetFingerprint hash = indexed_fingerprint(taxa);
@@ -379,6 +383,8 @@ bool SetPool::contains(Id id, Id taxon) const {
            ((arena[record.offset + taxon / 64] >> (taxon % 64)) & 1);
 }
 uint64_t SetPool::first_hash(Id id) const {
+    if (frozen_)
+        throw std::logic_error("Construction fingerprints were released by freeze");
     if (indexed())
         return fingerprints.at(id).sums[0];
     uint64_t hash = 0;
@@ -387,6 +393,8 @@ uint64_t SetPool::first_hash(Id id) const {
     return hash;
 }
 Id SetPool::find_difference(Id parent, Id child) const {
+    if (frozen_)
+        throw std::logic_error("Set lookup table was released by freeze");
     if (!indexed())
         return find(set_difference(bits(parent), bits(child)));
     if (count(child) > count(parent) || slots.empty())
@@ -457,11 +465,104 @@ void indexed_add_tree(CandidateSpace &space, const Tree &tree, bool original) {
         bags.live[id] = std::move(bag);
     }
 }
-Observations build_indexed_observations(const std::vector<Tree> &trees) {
+void indexed_add_trees(CandidateSpace &space, const std::vector<Tree> &trees, bool original,
+                        int threads, size_t begin, size_t end) {
+    if (space.sets.frozen())
+        throw std::logic_error("Cannot add candidate trees after freeze");
+    end = std::min(end, trees.size());
+    if (begin > end)
+        throw std::out_of_range("Indexed candidate tree window is out of bounds");
+    struct PreparedChild {
+        uint32_t lo, hi;
+        SetFingerprint hash;
+    };
+    struct PreparedNode {
+        PreparedChild parent;
+        size_t offset;
+        uint32_t children;
+        bool candidate, split;
+    };
+    struct PreparedTree {
+        std::shared_ptr<const IndexedTree> index;
+        std::vector<PreparedNode> nodes;
+        std::vector<PreparedChild> children;
+    };
+    auto prepare = [&](const Tree &tree) {
+        PreparedTree result;
+        TreeBags bags(tree);
+        result.index = bags.index;
+        for (Id id : tree.postorder()) {
+            const auto &node = tree.nodes[id];
+            auto children = tree.children(id);
+            std::vector<SetFingerprint> hashes;
+            hashes.reserve(children.size());
+            for (Id child : children)
+                hashes.push_back(bags.live[child]->hash);
+            auto bag = bags.merge(tree, id, children);
+            if (children.empty() || !original || node.event == SPECIATION) {
+                PreparedNode entry{{node.lo, node.hi, bag->hash}, result.children.size(), 0,
+                                   id != tree.root || tree.leaves.size() < space.taxa,
+                                   children.size() == 2};
+                if (entry.split || children.size() > 2)
+                    for (size_t at = 0; at < children.size(); ++at) {
+                        const auto &child = tree.nodes[children[at]];
+                        if (entry.split || (child.child != none && child.event != SPECIATION)) {
+                            result.children.push_back({child.lo, child.hi, hashes[at]});
+                            ++entry.children;
+                        }
+                    }
+                result.nodes.push_back(entry);
+            }
+            bags.live[id] = std::move(bag);
+        }
+        return result;
+    };
+    const size_t window = size_t(std::max(1, std::min(threads, 64)));
+    for (size_t first = begin; first < end; first += window) {
+        const size_t count = std::min(window, end - first);
+        std::vector<PreparedTree> prepared(count);
+        parallel_for(count, threads, [&](size_t i) { prepared[i] = prepare(trees[first + i]); });
+        for (auto &tree : prepared) {
+            auto add = [&](const PreparedChild &source, bool candidate = true) {
+                Id set = space.sets.intern_range(tree.index, source.lo, source.hi, false,
+                                                source.hash);
+                space.eligible.resize(space.sets.records.size(), false);
+                if (candidate && set != space.root && source.hash.count)
+                    space.eligible[set] = true;
+                return set;
+            };
+            for (const auto &node : tree.nodes) {
+                Id parent = add(node.parent, node.candidate);
+                if (node.split) {
+                    Id left = add(tree.children[node.offset]);
+                    Id right = add(tree.children[node.offset + 1]);
+                    space.add_split(parent, left, right);
+                } else
+                    for (uint32_t child = 0; child < node.children; ++child)
+                        add(tree.children[node.offset + child]);
+            }
+            // Candidate ranges keep only sources that supplied a novel clade;
+            // the node descriptors and all redundant source indexes die here.
+            tree = PreparedTree{};
+        }
+    }
+}
+Observations build_indexed_observations(const std::vector<Tree> &trees, int threads) {
     Observations observed(Intersection::I2);
     std::unordered_map<uint64_t, std::vector<Id>> partitions;
-    for (const Tree &tree : trees) {
+    struct PreparedChild {
+        uint32_t lo, hi;
+        SetFingerprint hash;
+    };
+    struct PreparedFamily {
+        std::shared_ptr<const IndexedTree> index;
+        std::vector<PreparedChild> children;
+        std::vector<uint32_t> degrees;
+    };
+    auto prepare = [](const Tree &tree) {
+        PreparedFamily result;
         TreeBags bags(tree);
+        result.index = bags.index;
         for (Id id : tree.postorder()) {
             const Node &node = tree.nodes[id];
             auto children = tree.children(id);
@@ -472,12 +573,33 @@ Observations build_indexed_observations(const std::vector<Tree> &trees) {
             auto bag = bags.merge(tree, id, children);
             if (node.event == SPECIATION && children.size() >= 2 &&
                 !(children.size() > 2 && bag->complete == bags.totals.size())) {
-                std::vector<Id> sets;
-                sets.reserve(children.size());
+                result.degrees.push_back(static_cast<uint32_t>(children.size()));
                 for (size_t child = 0; child < children.size(); ++child) {
                     const Node &source = tree.nodes[children[child]];
+                    result.children.push_back({source.lo, source.hi, hashes[child]});
+                }
+            }
+            bags.live[id] = std::move(bag);
+        }
+        return result;
+    };
+    // Occurrence sorting and duplicate-aware small-to-large merging are
+    // independent per gene. Only canonical insertion remains serial, preserving
+    // every set/source/partition ID and the old equal-score tie order.
+    const size_t window = size_t(std::max(1, std::min(threads, 64)));
+    for (size_t begin = 0; begin < trees.size(); begin += window) {
+        const size_t count = std::min(window, trees.size() - begin);
+        std::vector<PreparedFamily> prepared(count);
+        parallel_for(count, threads, [&](size_t i) { prepared[i] = prepare(trees[begin + i]); });
+        for (auto &family : prepared) {
+            size_t offset = 0;
+            for (uint32_t degree : family.degrees) {
+                std::vector<Id> sets;
+                sets.reserve(degree);
+                for (uint32_t child = 0; child < degree; ++child) {
+                    const auto &source = family.children[offset++];
                     sets.push_back(observed.sets.intern_range(
-                        bags.index, source.lo, source.hi, false, hashes[child]));
+                        family.index, source.lo, source.hi, false, source.hash));
                 }
                 std::sort(sets.begin(), sets.end());
                 uint64_t key = mix_indexed(sets.size());
@@ -508,7 +630,9 @@ Observations build_indexed_observations(const std::vector<Tree> &trees) {
                     observed.child_sets.insert(observed.child_sets.end(), sets.begin(), sets.end());
                 }
             }
-            bags.live[id] = std::move(bag);
+            // Shared indexes survive only if a genuinely new canonical set
+            // adopted this source; redundant family indexes are freed here.
+            family = PreparedFamily{};
         }
     }
     return observed;

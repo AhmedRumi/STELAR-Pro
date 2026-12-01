@@ -68,7 +68,8 @@ std::vector<Tree> read_trees(const std::string &, Registry &, bool register_name
                              bool strip_copy_suffix = true);
 std::string newick(const Tree &, const Registry &, bool event_tags = false);
 Tree restrict_tree(const Tree &, const std::vector<int> &);
-std::vector<Tree> restrict_genes(const std::vector<Tree> &, const std::vector<Id> &, size_t);
+std::vector<Tree> restrict_genes(const std::vector<Tree> &, const std::vector<Id> &, size_t,
+                               int threads = 1);
 struct Config {
     Intersection intersection = Intersection::I2;
     int mode = 1, threads = 1, seeds = 2, rounds = 4;
@@ -137,6 +138,10 @@ class SetPool {
     std::vector<Id> member_ids(Id) const;
     bool contains(Id, Id taxon) const;
     uint64_t first_hash(Id) const;
+    // End canonical construction and release hashing-only tables. Membership
+    // indexes remain alive for weights and tree reconstruction.
+    void freeze();
+    bool frozen() const { return frozen_; }
     std::vector<std::shared_ptr<const IndexedTree>> indexed_trees;
     std::vector<IndexedRange> range_records;
     std::vector<RangeSpan> ranges;
@@ -155,6 +160,7 @@ class SetPool {
 
   private:
     Intersection mode_;
+    bool frozen_ = false;
     std::unordered_map<const IndexedTree *, Id> indexed_tree_ids;
     void indexed_rehash(size_t);
     Id find_indexed_members(const std::vector<Id> &) const;
@@ -180,8 +186,11 @@ struct CandidateSpace {
     Id add_cluster(const Bits &, bool candidate = true);
     void add_split(Id, Id, Id);
     void add_tree(const Tree &, bool original = false);
+    void add_trees(const std::vector<Tree> &, bool original, int threads = 1,
+                   size_t begin = 0, size_t end = std::numeric_limits<size_t>::max());
     void add_cross(const Config &);
     void finalize();
+    void freeze();
     std::vector<Id> reachable(bool) const;
 
   private:
@@ -198,9 +207,12 @@ struct Observations {
     std::vector<Id> child_sets;
     std::vector<Observation> partitions;
 };
-Observations build_observations(const std::vector<Tree> &, Intersection = Intersection::I1);
+Observations build_observations(const std::vector<Tree> &, Intersection = Intersection::I1,
+                                int threads = 1);
 void indexed_add_tree(CandidateSpace &, const Tree &, bool);
-Observations build_indexed_observations(const std::vector<Tree> &);
+void indexed_add_trees(CandidateSpace &, const std::vector<Tree> &, bool, int,
+                       size_t begin = 0, size_t end = std::numeric_limits<size_t>::max());
+Observations build_indexed_observations(const std::vector<Tree> &, int threads = 1);
 uint32_t indexed_intersection(const SetPool &, Id, const SetPool &, Id);
 Score split_weight(const SetPool &, Id, Id, const Observations &);
 struct InferenceResult {
@@ -228,7 +240,8 @@ void complete_tree(Tree &, const std::vector<Id> &, size_t, bool);
 Tree upgma(Matrix, const Config &);
 void add_s4_candidates(CandidateSpace &, const std::vector<Tree> &, const Registry &,
                        const Config &, Scope = Scope::LINEAGE);
-std::vector<Tree> generate_s6(const std::vector<Tree> &, const Registry &, const Config &);
+std::vector<Tree> generate_s6(const std::vector<Tree> &, const Registry &, const Config &,
+                             Observations *shared_observations = nullptr);
 bool cuda_available(std::string *reason = nullptr);
 std::vector<Split> cuda_cross_candidates(const CandidateSpace &, const Config &);
 std::vector<Score> cuda_weights(const CandidateSpace &, const Observations &,
@@ -244,6 +257,14 @@ class CudaFocus {
   public:
     virtual ~CudaFocus() = default;
     virtual Focus focus(Id, const std::vector<Id> &) = 0;
+    virtual std::vector<Focus> focus_batch(const std::vector<Id> &queries,
+                                          const std::vector<Id> &selected) {
+        std::vector<Focus> result;
+        result.reserve(queries.size());
+        for (Id taxon : queries)
+            result.push_back(focus(taxon, selected));
+        return result;
+    }
 };
 std::unique_ptr<CudaFocus> make_cuda_focus(const Observations &, size_t, const Config &);
 Focus cpu_focus(const Observations &, size_t, Id, const std::vector<Id> &);

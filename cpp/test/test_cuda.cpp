@@ -180,7 +180,120 @@ void streamed_focus(Config cfg) {
         auto a = gpu->focus(x, selected), b = cpu_focus(o, 200000, x, selected);
         ensure(a.pair == b.pair && a.sister == b.sister, "streamed GPU focus differs from CPU");
     }
+    std::vector<Id> queries = {190000, 190050, 190000, 190199, 190198};
+    const std::vector<Id> selected = {1, 0, 190025, 190099};
+    for (int pass = 0; pass < 2; ++pass) {
+        auto answers = gpu->focus_batch(queries, selected);
+        ensure(answers.size() == queries.size(), "staged batch focus result length");
+        for (size_t i = 0; i < queries.size(); ++i) {
+            auto expected = cpu_focus(o, 200000, queries[i], selected);
+            ensure(answers[i].pair == expected.pair && answers[i].sister == expected.sister,
+                   "staged I1 batched focus or posting cache differs from CPU");
+        }
+    }
     std::cout << "CUDA bounded nonresident focused-support staging parity passed\n";
+}
+void batched_focus(Config cfg) {
+    for (Intersection mode : {Intersection::I1, Intersection::I2}) {
+        cfg.intersection = mode;
+        for (size_t n : {size_t(100), size_t(101), size_t(2000)}) {
+            Registry registry;
+            for (size_t i = 0; i < n; ++i)
+                registry.add("t" + std::to_string(i));
+            std::vector<Tree> genes;
+            for (const auto *text : {
+                     "(((t0,t1)S,(t63,t64)S)S,(t7,(t99,t81)S)S)S;",
+                     "((t1,t0)S,(t1,(t64,t5)S)S)D;",
+                     "(t0,t1,t63,(t64,t81)S)S;"})
+                genes.push_back(parse_newick(text, registry, false, false));
+            genes.push_back(genes[0]);
+            auto o = build_observations(genes, mode);
+            auto gpu = make_cuda_focus(o, n, cfg);
+            ensure(bool(gpu), "batched focus factory failed");
+            std::vector<Id> queries;
+            const std::vector<Id> base = {81, 1, 2, 5, 6, 42, 1};
+            for (size_t i = 0; i < 143; ++i)
+                queries.push_back(base[i % base.size()]);
+            std::vector<Id> selected = {Id(n - 1), 64, 0, 63, 7, 9, 3};
+            for (int pass = 0; pass < 3; ++pass) {
+                if (pass == 1)
+                    selected.resize(4);
+                if (pass == 2)
+                    std::reverse(selected.begin(), selected.end());
+                auto answers = gpu->focus_batch(queries, selected);
+                ensure(answers.size() == queries.size(), "batch result count or duplicates lost");
+                for (size_t i = 0; i < queries.size(); ++i) {
+                    const auto expected = cpu_focus(o, n, queries[i], selected);
+                    ensure(answers[i].n == n && answers[i].selected == selected &&
+                               answers[i].pair == expected.pair &&
+                               answers[i].sister == expected.sister,
+                           "batched focus boundary/order/polytomy differs from CPU");
+                }
+                for (Id x : base) {
+                    const auto scalar = gpu->focus(x, selected);
+                    const auto expected = cpu_focus(o, n, x, selected);
+                    ensure(scalar.pair == expected.pair && scalar.sister == expected.sister,
+                           "scalar focus changed after batched cache replacement");
+                }
+            }
+            ensure(gpu->focus_batch({}, selected).empty(), "empty query batch");
+            const auto empty = gpu->focus_batch({1, 1, 5}, {});
+            ensure(empty.size() == 3 && empty[0].pair.empty() && empty[2].sister.empty(),
+                   "empty selected batch");
+            bool rejected = false;
+            try {
+                gpu->focus_batch({1}, {0, 0});
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            }
+            ensure(rejected, "batch accepted duplicate selected species");
+            rejected = false;
+            try {
+                gpu->focus_batch({0}, {0, 1});
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            }
+            ensure(rejected, "batch accepted focus species inside selected backbone");
+            rejected = false;
+            try {
+                gpu->focus_batch({Id(n)}, {});
+            } catch (const std::out_of_range &) {
+                rejected = true;
+            }
+            ensure(rejected, "batch accepted invalid focus species");
+            if (mode == Intersection::I2)
+                ensure(o.sets.arena.empty(), "I2 batched focus created persistent bitsets");
+        }
+        // A small cap forces internal query tiling even when the caller sends
+        // many queries; replacing the smaller earlier cache must stay bounded.
+        Registry registry;
+        for (size_t i = 0; i < 2000; ++i)
+            registry.add("t" + std::to_string(i));
+        auto gene = parse_newick("((t500,t501)S,(t0,(t63,t139)S)S)S;", registry, false, false);
+        auto o = build_observations({gene}, mode);
+        cfg.gpu_treewalk_cap_mb = 1;
+        auto gpu = make_cuda_focus(o, 2000, cfg);
+        std::vector<Id> selected(140), queries = {500, 501, 502, 500, 550};
+        std::iota(selected.begin(), selected.end(), 0);
+        std::reverse(selected.begin(), selected.end());
+        const auto answers = gpu->focus_batch(queries, selected);
+        for (size_t i = 0; i < queries.size(); ++i) {
+            auto expected = cpu_focus(o, 2000, queries[i], selected);
+            ensure(answers[i].pair == expected.pair && answers[i].sister == expected.sister,
+                   "1 MiB query tile differs from CPU");
+        }
+        selected.resize(300);
+        std::iota(selected.begin(), selected.end(), 0);
+        bool rejected = false;
+        try {
+            gpu->focus_batch({500}, selected);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        ensure(rejected, "oversized focused result ignored memory cap");
+        cfg.gpu_treewalk_cap_mb = 512;
+    }
+    std::cout << "CUDA I1/I2 bounded batched focus, duplicates, 100/101/2000 taxa and cap parity passed\n";
 }
 } // namespace
 int main() {
@@ -200,6 +313,7 @@ int main() {
         similarity_and_boundaries(cfg);
         cross_tree(cfg);
         streamed_focus(cfg);
+        batched_focus(cfg);
         return 0;
     } catch (const std::exception &e) {
         std::cerr << "CUDA parity failure: " << e.what() << '\n';

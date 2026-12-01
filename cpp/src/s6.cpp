@@ -11,6 +11,15 @@
 namespace stelar {
 namespace {
 
+void s3_elapsed(const Config &cfg, const std::string &phase,
+                std::chrono::steady_clock::time_point start) {
+    std::ostringstream message;
+    message << "S3 " << phase << ": "
+            << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
+            << " s";
+    log(cfg, message.str());
+}
+
 // Stable integer node identifiers replace the Java greedy-node graph. Each
 // subtree refers to one interval in a shared DFS leaf ordering, rather than
 // owning its own array of descendant species.
@@ -516,6 +525,78 @@ Id group_upgma(GreedyTree &tree, const std::vector<Id> &group, const Matrix &mat
     return roots.back();
 }
 
+// Each group builds a private node array. Appending it later in edge order
+// preserves the serial node numbering and all subsequent NNI tie decisions.
+Id append_group(GreedyTree &target, const GreedyTree &source) {
+    if (source.root == none || target.nodes.size() + source.nodes.size() >= none)
+        throw std::runtime_error("Invalid or oversized S3 partition tree");
+    const Id offset = static_cast<Id>(target.nodes.size());
+    target.nodes.reserve(target.nodes.size() + source.nodes.size());
+    for (GreedyNode node : source.nodes) {
+        if (node.left != none)
+            node.left += offset;
+        if (node.right != none)
+            node.right += offset;
+        if (node.parent != none)
+            node.parent += offset;
+        target.nodes.push_back(node);
+    }
+    return source.root + offset;
+}
+
+void attach_partition(GreedyTree &tree, Id edge, Id partition) {
+    const Id parent = tree.nodes[edge].parent;
+    const Id joined = tree.joint(edge, partition);
+    tree.nodes[joined].parent = parent;
+    if (parent == none)
+        tree.root = joined;
+    else if (tree.nodes[parent].left == edge)
+        tree.nodes[parent].left = joined;
+    else if (tree.nodes[parent].right == edge)
+        tree.nodes[parent].right = joined;
+    else
+        throw std::runtime_error("S3 backbone parent changed during grouped attachment");
+}
+
+size_t attach_partition_groups(GreedyTree &tree,
+                               const std::vector<std::vector<Id>> &groups,
+                               const std::vector<Id> &edges,
+                               std::vector<Matrix> &matrices, const Config &cfg) {
+    std::vector<Id> jobs;
+    size_t largest = 1;
+    for (Id i = 0; i < groups.size(); ++i)
+        if (!groups[i].empty()) {
+            jobs.push_back(i);
+            largest = std::max(largest, groups[i].size());
+        }
+    // UPGMA has a triangular (2m-1)-cluster matrix and a lazy pair heap.
+    // Conservatively charge 64m^2 bytes per active worker; retained results
+    // contain only O(n) nodes. Always permit one oversized group to progress.
+    constexpr size_t scratch_budget = size_t(256) << 20;
+    const size_t square_limit = scratch_budget / 64;
+    const size_t max_workers = largest > square_limit / largest
+                                   ? 1
+                                   : std::max<size_t>(1, scratch_budget / (64 * largest * largest));
+    const int workers = static_cast<int>(std::min<size_t>(
+        std::max(1, cfg.threads), std::min(std::max<size_t>(1, jobs.size()), max_workers)));
+    std::vector<std::unique_ptr<GreedyTree>> built(groups.size());
+    parallel_for(jobs.size(), workers, [&](size_t at) {
+        const Id i = jobs[at];
+        auto local = std::make_unique<GreedyTree>(groups[i].size());
+        local->root = group_upgma(*local, groups[i], matrices[i]);
+        matrices[i] = Matrix{}; // No other worker reads this group's matrix.
+        built[i] = std::move(local);
+    });
+    for (Id i : jobs) {
+        const Id partition = append_group(tree, *built[i]);
+        built[i].reset();
+        attach_partition(tree, edges[i], partition);
+    }
+    log(cfg, "S3 partition UPGMA: " + std::to_string(jobs.size()) + " independent trees, " +
+                 std::to_string(workers) + " bounded CPU workers");
+    return jobs.size();
+}
+
 // All groups are disjoint. Accumulate their matrices directly during one
 // postorder traversal of each observed component. Small-to-large buckets hold
 // only live group leaves; restricted Tree copies are never materialized here.
@@ -604,6 +685,7 @@ std::vector<Matrix> partition_matrices(const std::vector<Tree> &components,
         const Matrix &den = denominators[g];
         for (size_t i = 0; i < num.values.size(); ++i)
             num.values[i] = den.values[i] > 0 ? num.values[i] / den.values[i] : 0;
+        denominators[g] = Matrix{};
     }
     log(cfg, "S3 partition matrices: " + std::to_string(groups.size()) +
                  " disjoint groups in one DISCO traversal");
@@ -612,17 +694,17 @@ std::vector<Matrix> partition_matrices(const std::vector<Tree> &components,
 
 std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
                                   const std::vector<Id> &selected, size_t global_taxa,
-                                  const Config &cfg) {
+                                  const Config &cfg, CandidateSpace *candidates = nullptr) {
     const size_t n = selected.size();
     std::vector<int> map(global_taxa, -1);
     for (Id i = 0; i < n; ++i)
         map[selected[i]] = static_cast<int>(i);
-    std::vector<Tree> restricted;
-    restricted.reserve(components.size());
-    for (const Tree &source : components) {
+    std::vector<Tree> restricted(components.size());
+    parallel_for(components.size(), cfg.threads, [&](size_t i) {
+        const Tree &source = components[i];
         Tree tree = restrict_tree(source, map);
         if (tree.root == none)
-            continue;
+            return;
         tree.scoped = true;
         tree.missing.clear();
         for (Id local = 0; local < n; ++local)
@@ -632,8 +714,11 @@ std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
                 tree.missing[local / 64] |= uint64_t(1) << (local % 64);
             }
         if (tree.leaves.size() + cardinality(tree.missing) >= 3)
-            restricted.push_back(std::move(tree));
-    }
+            restricted[i] = std::move(tree);
+    });
+    restricted.erase(std::remove_if(restricted.begin(), restricted.end(),
+                                    [](const Tree &tree) { return tree.root == none; }),
+                     restricted.end());
     Matrix matrix = triplet_matrix(restricted, n, cfg, n >= 64);
     bool missing = false;
     for (const Tree &tree : restricted)
@@ -642,25 +727,88 @@ std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
             break;
         }
     std::vector<Id> rows = missing ? sorted_rows(matrix, cfg) : std::vector<Id>{};
-    parallel_for(restricted.size(), cfg.threads, [&](size_t i) {
-        if (cardinality(restricted[i].missing))
-            complete_tree(restricted[i], rows, n, true);
-    });
     std::vector<Tree> guides;
-    guides.reserve(restricted.size() + 1);
-    for (Tree &tree : restricted)
-        if (tree.leaves.size() >= 3)
-            guides.push_back(std::move(tree));
-    guides.push_back(upgma(std::move(matrix), cfg));
-    log(cfg, "S3 backbone: " + std::to_string(n) + " taxa, " + std::to_string(guides.size() - 1) +
+    if (!candidates)
+        guides.reserve(restricted.size() + 1);
+    const size_t batch_size =
+        std::max<size_t>(64, std::min<size_t>(256, size_t(std::max(1, cfg.threads)) * 8));
+    size_t completed = 0;
+    for (size_t from = 0; from < restricted.size(); from += batch_size) {
+        const size_t count = std::min(batch_size, restricted.size() - from);
+        parallel_for(count, cfg.threads, [&](size_t i) {
+            Tree &tree = restricted[from + i];
+            if (cardinality(tree.missing))
+                complete_tree(tree, rows, n, true);
+        });
+        if (candidates) {
+            // Prepare independent tree fingerprints on workers, then intern
+            // each tree's candidates in original order for deterministic ties.
+            size_t first = from;
+            while (first < from + count) {
+                while (first < from + count && restricted[first].leaves.size() < 3)
+                    ++first;
+                size_t end = first;
+                while (end < from + count && restricted[end].leaves.size() >= 3)
+                    ++end;
+                if (first < end)
+                    candidates->add_trees(restricted, false, cfg.threads, first, end);
+                first = end;
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            Tree &tree = restricted[from + i];
+            if (tree.leaves.size() >= 3) {
+                ++completed;
+                if (!candidates)
+                    guides.push_back(std::move(tree)); // White-box dump/oracle helper.
+            }
+            tree = Tree{}; // I2 retains only shared compact membership indexes.
+        }
+    }
+    std::vector<Id>().swap(rows);
+    Tree guide = upgma(std::move(matrix), cfg);
+    if (candidates)
+        candidates->add_tree(guide, false);
+    else
+        guides.push_back(std::move(guide));
+    log(cfg, "S3 backbone: " + std::to_string(n) + " taxa, " + std::to_string(completed) +
                  " completed duplication-scope components + UPGMA");
     return guides;
+}
+
+InferenceResult backbone_dp(const std::vector<Tree> &genes,
+                             const std::vector<Tree> &components, const Registry &registry,
+                             const std::vector<Id> &selected, const Config &cfg) {
+    auto start = std::chrono::steady_clock::now();
+    Registry subset;
+    for (Id taxon : selected)
+        subset.add(registry.names.at(taxon));
+    Observations observed(cfg.intersection);
+    {
+        std::vector<Tree> restricted =
+            restrict_genes(genes, selected, registry.size(), cfg.threads);
+        observed = build_observations(restricted, cfg.intersection, cfg.threads);
+    } // Compact observations own every membership needed by the weight call.
+    observed.sets.freeze();
+    s3_elapsed(cfg, "backbone restriction and observations", start);
+    start = std::chrono::steady_clock::now();
+    CandidateSpace candidates(selected.size(), cfg.intersection);
+    backbone_guides(components, selected, registry.size(), cfg, &candidates);
+    if (cfg.cross_tree)
+        candidates.add_cross(cfg);
+    candidates.finalize();
+    candidates.freeze();
+    s3_elapsed(cfg, "backbone candidate preparation", start);
+    start = std::chrono::steady_clock::now();
+    InferenceResult result = infer(candidates, observed, subset, cfg);
+    s3_elapsed(cfg, "backbone scoring and DP", start);
+    return result;
 }
 
 } // namespace
 
 std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &registry,
-                              const Config &cfg) {
+                              const Config &cfg, Observations *shared_observations) {
     const size_t n = registry.size();
     if (n <= 100) {
         // The executable routes this case through S2's complete DP pipeline.
@@ -669,10 +817,18 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
     }
     if (cfg.rounds < 1)
         throw std::invalid_argument("S3 needs at least one round");
+    if (shared_observations &&
+        shared_observations->sets.indexed() != (cfg.intersection == Intersection::I2))
+        throw std::invalid_argument("S3 shared observations use a different intersection mode");
     DiscoResult disco = decompose(genes, n, Scope::DUPLICATION, cfg);
     if (disco.trees.empty())
         throw std::runtime_error("S3 needs at least one DISCO component");
-    Observations observed = build_observations(genes, cfg.intersection);
+    Observations owned_observations(cfg.intersection);
+    if (!shared_observations) {
+        owned_observations = build_observations(genes, cfg.intersection, cfg.threads);
+        owned_observations.sets.freeze();
+    }
+    const Observations &observed = shared_observations ? *shared_observations : owned_observations;
     ColourIndex colour(observed, n);
     std::unique_ptr<CudaFocus> gpu;
     if (cfg.compute != Config::CPU) {
@@ -703,19 +859,7 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
         std::vector<Id> selected(order.begin(), order.begin() + m);
         GreedyTree tree(n);
         {
-            Registry subset;
-            for (Id taxon : selected)
-                subset.add(registry.names[taxon]);
-            std::vector<Tree> restricted_genes = restrict_genes(genes, selected, n);
-            std::vector<Tree> guides = backbone_guides(disco.trees, selected, n, cfg);
-            CandidateSpace candidates(m, cfg.intersection);
-            for (const Tree &guide : guides)
-                candidates.add_tree(guide, true);
-            if (cfg.cross_tree)
-                candidates.add_cross(cfg);
-            candidates.finalize();
-            Observations backbone_observed = build_observations(restricted_genes, cfg.intersection);
-            InferenceResult inferred = infer(candidates, backbone_observed, subset, cfg);
+            InferenceResult inferred = backbone_dp(genes, disco.trees, registry, selected, cfg);
             tree.import(inferred.tree, selected);
         } // Release backbone trees, cluster tables, transitions and scoring buffers.
         std::vector<Id> edges = tree.preorder;
@@ -724,38 +868,48 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
         for (Id i = 0; i < edges.size(); ++i)
             edge_id[edges[i]] = i;
         const std::vector<Id> backbone_taxa = tree.leaves;
-        for (size_t at = m; at < n; ++at) {
-            Id taxon = order[at];
-            Focus focused = gpu ? gpu->focus(taxon, backbone_taxa)
-                                : cpu_focus(observed, n, taxon, backbone_taxa);
-            Id edge = locate(tree, taxon, focused, random);
-            groups[edge_id[edge]].push_back(taxon);
+        auto start = std::chrono::steady_clock::now();
+        constexpr size_t placement_budget = size_t(16) << 20;
+        const size_t max_cells = placement_budget / (2 * sizeof(uint64_t));
+        const size_t batch_size = m > max_cells / m
+                                      ? 1
+                                      : std::max<size_t>(1, std::min<size_t>(8, max_cells / (m * m)));
+        for (size_t at = m; at < n; at += batch_size) {
+            const size_t count = std::min(batch_size, n - at);
+            std::vector<Id> queries(order.begin() + at, order.begin() + at + count);
+            std::vector<Focus> focused;
+            if (gpu)
+                focused = gpu->focus_batch(queries, backbone_taxa);
+            else {
+                focused.resize(count);
+                parallel_for(count, cfg.threads, [&](size_t i) {
+                    focused[i] = cpu_focus(observed, n, queries[i], backbone_taxa);
+                });
+            }
+            if (focused.size() != count)
+                throw std::runtime_error("S3 CUDA placement batch returned an invalid size");
+            // Placement scores are independent on the fixed backbone. Consume
+            // results in original taxon order to preserve every RNG tie draw.
+            for (size_t i = 0; i < count; ++i) {
+                const Id edge = locate(tree, queries[i], focused[i], random);
+                groups[edge_id[edge]].push_back(queries[i]);
+            }
         }
+        s3_elapsed(cfg, "fixed-backbone placements", start);
+        start = std::chrono::steady_clock::now();
         std::vector<Matrix> matrices = partition_matrices(disco.trees, groups, n, cfg);
-        size_t nonempty = 0;
-        for (size_t i = 0; i < edges.size(); ++i) {
-            if (groups[i].empty())
-                continue;
-            ++nonempty;
-            Id edge = edges[i], parent = tree.nodes[edge].parent;
-            Id partition = group_upgma(tree, groups[i], matrices[i]);
-            matrices[i] = Matrix();
-            Id joined = tree.joint(edge, partition);
-            tree.nodes[joined].parent = parent;
-            if (parent == none)
-                tree.root = joined;
-            else if (tree.nodes[parent].left == edge)
-                tree.nodes[parent].left = joined;
-            else if (tree.nodes[parent].right == edge)
-                tree.nodes[parent].right = joined;
-            else
-                throw std::runtime_error("S3 backbone parent changed during grouped attachment");
-        }
+        s3_elapsed(cfg, "partition matrix accumulation", start);
+        start = std::chrono::steady_clock::now();
+        const size_t nonempty = attach_partition_groups(tree, groups, edges, matrices, cfg);
+        std::vector<Matrix>().swap(matrices);
+        s3_elapsed(cfg, "partition tree construction and attachment", start);
         tree.refresh();
         log(cfg, "S3 round " + std::to_string(round + 1) + "/" + std::to_string(cfg.rounds) + ": " +
                      std::to_string(n - m) + " placements in " + std::to_string(nonempty) +
                      " groups");
+        start = std::chrono::steady_clock::now();
         refine_nni(tree, colour, cfg);
+        s3_elapsed(cfg, "triplet NNI refinement", start);
         proposals.push_back(tree.export_tree());
     }
     return proposals;

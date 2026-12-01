@@ -615,7 +615,7 @@ void filter_taxa(std::vector<Tree> &trees, Registry &r, const Config &cfg) {
     if (ids.size() < 3)
         throw std::invalid_argument(
             "Fewer than three listed taxa occur in the effective tree universe");
-    trees = restrict_genes(trees, ids, r.size());
+    trees = restrict_genes(trees, ids, r.size(), cfg.threads);
     trees.erase(std::remove_if(trees.begin(), trees.end(),
                                [&](auto &t) {
                                    return cfg.score_only ? cardinality(t.taxa()) < 3
@@ -762,7 +762,7 @@ bool matrix_diagnostic(const std::vector<Tree> &genes, const Registry &reg, cons
 Score fixed_score(const Tree &t, const Observations &o, const Registry &r, const Config &cfg) {
     CandidateSpace c(r.size(), cfg.intersection);
     c.add_tree(t, false);
-    c.finalize();
+    c.freeze();
     auto ids = c.reachable(false);
     Score s = 0;
     std::vector<Score> w;
@@ -896,7 +896,9 @@ int execute(Config cfg) {
         if (t.leaves.size() != reg.size() || cardinality(t.taxa()) != reg.size())
             throw std::invalid_argument(
                 "Species tree must contain every effective taxon exactly once");
-        auto observations = build_observations(genes, cfg.intersection);
+        auto observations = build_observations(genes, cfg.intersection, cfg.threads);
+        observations.sets.freeze();
+        std::vector<Tree>().swap(genes);
         auto score = fixed_score(t, observations, reg, cfg);
         std::string text = "Final triplet score = " + score_string(score) + "\n";
         log(cfg, text);
@@ -909,15 +911,28 @@ int execute(Config cfg) {
     }
     if (matrix_diagnostic(genes, reg, cfg))
         return 0;
+    const size_t family_count = genes.size();
+    std::unique_ptr<Observations> original_observations;
+    auto prepare_observations = [&] {
+        const auto started = std::chrono::steady_clock::now();
+        original_observations = std::make_unique<Observations>(
+            build_observations(genes, cfg.intersection, cfg.threads));
+        original_observations->sets.freeze();
+        log(cfg, "Original observation preparation: " +
+                     std::to_string(std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - started).count()) +
+                     " s" + (cfg.mode == 3 ? "; shared by S3 guides and final DP" : ""));
+    };
+    if (cfg.mode == 3)
+        prepare_observations();
     auto prep = std::chrono::steady_clock::now();
     CandidateSpace candidates(reg.size(), cfg.intersection);
     if (cfg.mode == 1) {
-        for (auto &t : genes)
-            candidates.add_tree(t, true);
+        candidates.add_trees(genes, true, cfg.threads);
     } else if (cfg.mode == 2)
         add_s4_candidates(candidates, genes, reg, cfg);
     else {
-        auto guides = generate_s6(genes, reg, cfg);
+        auto guides = generate_s6(genes, reg, cfg, original_observations.get());
         for (auto &t : guides)
             candidates.add_tree(t, false);
     }
@@ -933,7 +948,12 @@ int execute(Config cfg) {
         dump_sets(candidates, reg, cfg.dump_clusters);
     if (cfg.option("--verify-hash") || cfg.option("--verify-clusters"))
         dump_sets(candidates, reg, cfg.output.empty() ? "cpp-clusters.tsv" : cfg.output);
-    auto observations = build_observations(genes, cfg.intersection);
+    if (!original_observations)
+        prepare_observations();
+    const auto &observations = *original_observations;
+    // Final scoring owns immutable leaf/occurrence indexes. All restrictions,
+    // completion and diagnostics that require original node graphs are done.
+    std::vector<Tree>().swap(genes);
     log(cfg,
         "Original unique rooted partitions: " + std::to_string(observations.partitions.size()));
     if (cfg.option("--verify-partitions")) {
@@ -966,6 +986,7 @@ int execute(Config cfg) {
     }
     if (cfg.option("--verify-hash") || cfg.option("--verify-clusters"))
         return 0;
+    candidates.freeze();
     auto result = infer(candidates, observations, reg, cfg);
     std::string tree = newick(result.tree, reg);
     write_file(cfg.output, tree + "\n");
@@ -984,7 +1005,9 @@ int execute(Config cfg) {
         }
         for (auto &t : rawgenes)
             t = restrict_tree(t, map);
-        auto rawobs = build_observations(rawgenes, cfg.intersection);
+        auto rawobs = build_observations(rawgenes, cfg.intersection, cfg.threads);
+        rawobs.sets.freeze();
+        std::vector<Tree>().swap(rawgenes);
         final_score = fixed_score(result.tree, rawobs, reg, cfg);
     }
     log(cfg, "Inference DP: optimization-objective triplet score = " + score_string(result.score));
@@ -1000,7 +1023,7 @@ int execute(Config cfg) {
         s << "{\n  \"mode\": \"s" << cfg.mode << "\",\n  \"intersection\": \""
           << (cfg.intersection == Intersection::I2 ? "I2" : "I1")
           << "\",\n  \"taxa\": " << reg.size()
-          << ",\n  \"families\": " << genes.size() << ",\n  \"clusters\": " << result.clusters
+          << ",\n  \"families\": " << family_count << ",\n  \"clusters\": " << result.clusters
           << ",\n  \"splits\": " << result.splits << ",\n  \"scored_splits\": " << result.scored
           << ",\n  \"partitions\": " << observations.partitions.size()
           << ",\n  \"optimization_score\": \"" << score_string(result.score)

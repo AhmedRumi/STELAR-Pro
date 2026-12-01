@@ -65,18 +65,18 @@ InferenceResult restricted_oracle(const std::vector<Tree> &genes,
     Matrix matrix = triplet_matrix(restricted_components, selected.size(), cfg,
                                    selected.size() >= 64);
     auto rows = sorted_rows(matrix, cfg);
-    CandidateSpace candidates(selected.size());
+    CandidateSpace candidates(selected.size(), cfg.intersection);
     for (Tree &component : restricted_components) {
         if (cardinality(component.missing))
             complete_tree(component, rows, selected.size(), true);
         if (component.leaves.size() >= 3)
-            candidates.add_tree(component, true);
+            candidates.add_tree(component, false);
     }
-    candidates.add_tree(upgma(std::move(matrix), cfg), true);
+    candidates.add_tree(upgma(std::move(matrix), cfg), false);
     if (cfg.cross_tree)
         candidates.add_cross(cfg);
     candidates.finalize();
-    Observations observed = build_observations(restricted_genes);
+    Observations observed = build_observations(restricted_genes, cfg.intersection, cfg.threads);
     auto result = infer(candidates, observed, subset, cfg);
     assert(result.score == rescore(result.tree, observed));
     return result;
@@ -121,7 +121,7 @@ void check_groups(const Config &cfg) {
     assert(newick(genes[0], registry, true) == initial);
     assert(newick(disco.trees[0], registry, true) == component_initial);
 
-    // Synthetic joins must retain the event filter used by production backbones.
+    // Candidate construction must admit synthetic completion joins like S2.
     Tree completed = parse_newick("(a,b)S;", registry, false);
     completed.scoped = true;
     completed.missing = singleton(registry.find("c"));
@@ -141,7 +141,7 @@ void check_prepartition(const Config &cfg) {
                                  balanced(24, 129) + ")S;", registry));
     auto expected = production_prepared_round(genes, registry, cfg);
     auto disco = decompose(genes, registry.size(), Scope::DUPLICATION, cfg);
-    auto observed = build_observations(genes);
+    auto observed = build_observations(genes, cfg.intersection, cfg.threads);
     auto inferred = subset_triplet_dp(genes, disco.trees, registry, expected.selected, cfg);
     GreedyTree tree(registry.size());
     tree.import(inferred.tree, expected.selected);
@@ -206,7 +206,7 @@ int main(int argc, char **argv) {
     cfg.cross_tree = true;
     check_groups(cfg);
     check_prepartition(cfg);
-    std::cout << "Partition-DP: restricted oracle, original-only evidence, completion tags, "
+    std::cout << "Partition-DP: restricted oracle, original-only evidence, completion joins, "
                  "tiny/zero-evidence groups, input immutability, unchanged backbone/placements, "
                  "1/4-worker determinism and CPU/GPU parity passed\n";
 }

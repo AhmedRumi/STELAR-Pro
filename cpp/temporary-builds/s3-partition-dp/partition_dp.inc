@@ -1,29 +1,13 @@
 // The same local candidate/scoring recipe is shared by the backbone and each
 // partition. Observations always come from restricted ORIGINAL tagged genes.
-// Completing a proposal does not create scoring evidence or retag its joins.
+// Completion joins supply candidate splits, exactly as in production S2/S3;
+// their weight evidence remains the restricted original genes.
 InferenceResult subset_triplet_dp(const std::vector<Tree> &genes,
                                   const std::vector<Tree> &components,
                                   const Registry &registry,
                                   const std::vector<Id> &selected,
                                   const Config &cfg) {
-    Registry subset;
-    for (Id taxon : selected)
-        subset.add(registry.names.at(taxon));
-    Observations observed(cfg.intersection);
-    {
-        std::vector<Tree> restricted = restrict_genes(genes, selected, registry.size());
-        observed = build_observations(restricted, cfg.intersection);
-    } // The scoring forest is no longer needed after exact partition extraction.
-    CandidateSpace candidates(selected.size(), cfg.intersection);
-    {
-        std::vector<Tree> guides = backbone_guides(components, selected, registry.size(), cfg);
-        for (const Tree &guide : guides)
-            candidates.add_tree(guide, true);
-    } // Candidate sets/transitions own their data; release completed node arrays.
-    if (cfg.cross_tree)
-        candidates.add_cross(cfg);
-    candidates.finalize();
-    return infer(candidates, observed, subset, cfg);
+    return backbone_dp(genes, components, registry, selected, cfg);
 }
 
 // Append the local DP result without refreshing or replacing the fixed backbone.

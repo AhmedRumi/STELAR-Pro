@@ -474,15 +474,25 @@ Tree restrict_tree(const Tree &t, const std::vector<int> &map) {
     o.compact();
     return o;
 }
-std::vector<Tree> restrict_genes(const std::vector<Tree> &g, const std::vector<Id> &sel, size_t n) {
+std::vector<Tree> restrict_genes(const std::vector<Tree> &g, const std::vector<Id> &sel, size_t n,
+                                 int threads) {
     std::vector<int> map(n, -1);
     for (size_t i = 0; i < sel.size(); ++i)
         map.at(sel[i]) = i;
     std::vector<Tree> o;
-    for (auto &t : g) {
-        auto a = restrict_tree(t, map);
-        if (a.root != none)
-            o.push_back(std::move(a));
+    o.reserve(g.size());
+    // Only a worker-sized window owns traversal scratch and temporary results.
+    // Append in input order so filtering empty restrictions cannot reorder genes.
+    const size_t window = size_t(std::max(1, std::min(threads, 64)));
+    for (size_t begin = 0; begin < g.size(); begin += window) {
+        const size_t count = std::min(window, g.size() - begin);
+        std::vector<Tree> prepared(count);
+        parallel_for(count, threads, [&](size_t i) {
+            prepared[i] = restrict_tree(g[begin + i], map);
+        });
+        for (auto &tree : prepared)
+            if (tree.root != none)
+                o.push_back(std::move(tree));
     }
     return o;
 }
@@ -635,6 +645,8 @@ void SetPool::rehash(size_t capacity) {
     slots.swap(fresh);
 }
 Id SetPool::find(const Bits &raw) const {
+    if (frozen_)
+        throw std::logic_error("Set lookup table was released by freeze");
     if (indexed())
         return find_indexed_members(members(raw));
     if (slots.empty())
@@ -653,6 +665,8 @@ Id SetPool::find(const Bits &raw) const {
     return none;
 }
 Id SetPool::intern(const Bits &raw) {
+    if (frozen_)
+        throw std::logic_error("Cannot intern species sets after freeze");
     if (indexed()) {
         auto taxa = members(raw);
         Id known = find_indexed_members(taxa);
@@ -685,6 +699,14 @@ Id SetPool::intern(const Bits &raw) {
     arena.insert(arena.end(), raw.begin(), raw.begin() + n);
     slots[p] = id;
     return id;
+}
+void SetPool::freeze() {
+    if (frozen_)
+        return;
+    std::vector<Id>().swap(slots);
+    std::unordered_map<const IndexedTree *, Id>().swap(indexed_tree_ids);
+    std::vector<SetFingerprint>().swap(fingerprints);
+    frozen_ = true;
 }
 Bits SetPool::bits(Id i) const {
     if (indexed()) {
@@ -729,6 +751,8 @@ Id CandidateSpace::add_cluster(const Bits &b, bool candidate) {
     return id;
 }
 void CandidateSpace::add_split(Id p, Id a, Id b) {
+    if (sets.frozen())
+        throw std::logic_error("Cannot add candidate splits after freeze");
     if (!sets.count(a) || !sets.count(b) || sets.count(a) + sets.count(b) != sets.count(p))
         return;
     if (a > b)
@@ -793,7 +817,79 @@ void CandidateSpace::add_tree(const Tree &t, bool original) {
         live[i] = std::move(u);
     }
 }
+void CandidateSpace::add_trees(const std::vector<Tree> &trees, bool original, int threads,
+                                size_t begin, size_t end) {
+    if (sets.frozen())
+        throw std::logic_error("Cannot add candidate trees after freeze");
+    end = std::min(end, trees.size());
+    if (begin > end)
+        throw std::out_of_range("Candidate tree window is out of bounds");
+    if (sets.indexed()) {
+        indexed_add_trees(*this, trees, original, threads, begin, end);
+        return;
+    }
+    struct PreparedNode {
+        Bits parent;
+        std::vector<Bits> children;
+        bool candidate, split;
+    };
+    using PreparedTree = std::vector<PreparedNode>;
+    auto prepare = [&](const Tree &tree) {
+        PreparedTree result;
+        std::vector<Bits> live(tree.nodes.size());
+        for (Id id : tree.postorder()) {
+            const auto &node = tree.nodes[id];
+            auto children = tree.children(id);
+            Bits parent;
+            if (children.empty())
+                parent = singleton(node.taxon);
+            else
+                for (Id child : children)
+                    parent = set_union(parent, live[child]);
+            if (children.empty() || !original || node.event == SPECIATION) {
+                PreparedNode entry{parent, {}, id != tree.root || tree.leaves.size() < taxa,
+                                   children.size() == 2};
+                if (entry.split) {
+                    entry.children.reserve(2);
+                    for (Id child : children)
+                        entry.children.push_back(std::move(live[child]));
+                } else if (children.size() > 2) {
+                    for (Id child : children)
+                        if (tree.nodes[child].child != none &&
+                            tree.nodes[child].event != SPECIATION)
+                            entry.children.push_back(std::move(live[child]));
+                }
+                result.push_back(std::move(entry));
+            }
+            for (Id child : children)
+                Bits().swap(live[child]);
+            live[id] = std::move(parent);
+        }
+        return result;
+    };
+    const size_t window = size_t(std::max(1, std::min(threads, 64)));
+    for (size_t first = begin; first < end; first += window) {
+        const size_t count = std::min(window, end - first);
+        std::vector<PreparedTree> prepared(count);
+        parallel_for(count, threads, [&](size_t i) { prepared[i] = prepare(trees[first + i]); });
+        for (auto &tree : prepared) {
+            for (auto &node : tree) {
+                Id parent = add_cluster(node.parent, node.candidate);
+                if (node.split) {
+                    Id left = add_cluster(node.children[0]);
+                    Id right = add_cluster(node.children[1]);
+                    add_split(parent, left, right);
+                } else
+                    for (auto &child : node.children)
+                        add_cluster(child);
+            }
+            PreparedTree().swap(tree);
+        }
+    }
+}
 void CandidateSpace::add_cross(const Config &cfg) {
+    if (sets.frozen())
+        throw std::logic_error("Cannot construct cross-tree splits after freeze");
     if (cfg.compute == Config::GPU) {
         try {
             auto additional = cuda_cross_candidates(*this, cfg);
@@ -858,6 +954,13 @@ void CandidateSpace::finalize() {
     for (Id i = 0; i < splits.size(); ++i)
         transitions[cursor[splits[i].parent]++] = i;
 }
+void CandidateSpace::freeze() {
+    if (sets.frozen())
+        return;
+    finalize();
+    std::vector<uint64_t>().swap(split_keys);
+    sets.freeze();
+}
 std::vector<Id> CandidateSpace::reachable(bool prune) const {
     std::vector<Id> out;
     if (!prune) {
@@ -883,12 +986,17 @@ std::vector<Id> CandidateSpace::reachable(bool prune) const {
     }
     return out;
 }
-Observations build_observations(const std::vector<Tree> &trees, Intersection mode) {
+Observations build_observations(const std::vector<Tree> &trees, Intersection mode, int threads) {
     if (mode == Intersection::I2)
-        return build_indexed_observations(trees);
+        return build_indexed_observations(trees, threads);
     Observations o;
     std::unordered_map<uint64_t, std::vector<Id>> index;
-    for (auto &t : trees) {
+    struct PreparedFamily {
+        std::vector<Bits> child_sets;
+        std::vector<uint32_t> degrees;
+    };
+    auto prepare = [](const Tree &t) {
+        PreparedFamily result;
         std::vector<Bits> live(t.nodes.size());
         Bits all = t.taxa();
         for (Id i : t.postorder()) {
@@ -903,9 +1011,30 @@ Observations build_observations(const std::vector<Tree> &trees, Intersection mod
                 u = set_union(u, live[j]);
             if (v.event == SPECIATION && ch.size() >= 2 &&
                 !(ch.size() > 2 && set_difference(all, u).empty())) {
-                std::vector<Id> ids;
+                result.degrees.push_back(static_cast<uint32_t>(ch.size()));
                 for (Id j : ch)
-                    ids.push_back(o.sets.intern(live[j]));
+                    result.child_sets.push_back(std::move(live[j]));
+            }
+            for (Id j : ch)
+                Bits().swap(live[j]);
+            live[i] = std::move(u);
+        }
+        return result;
+    };
+    // Parallelize subtree preparation, keeping canonical set/partition insertion
+    // serial and in precisely the original family/postorder/child order.
+    const size_t window = size_t(std::max(1, std::min(threads, 64)));
+    for (size_t begin = 0; begin < trees.size(); begin += window) {
+        const size_t count = std::min(window, trees.size() - begin);
+        std::vector<PreparedFamily> prepared(count);
+        parallel_for(count, threads, [&](size_t i) { prepared[i] = prepare(trees[begin + i]); });
+        for (auto &family : prepared) {
+            size_t offset = 0;
+            for (uint32_t degree : family.degrees) {
+                std::vector<Id> ids;
+                ids.reserve(degree);
+                for (uint32_t child = 0; child < degree; ++child)
+                    ids.push_back(o.sets.intern(family.child_sets[offset++]));
                 std::sort(ids.begin(), ids.end());
                 uint64_t h = mix(ids.size());
                 for (Id a : ids)
@@ -925,14 +1054,16 @@ Observations build_observations(const std::vector<Tree> &trees, Intersection mod
                         throw std::overflow_error("Partition frequency exceeds uint32");
                     ++o.partitions[known].frequency;
                 } else {
+                    if (o.partitions.size() >= none)
+                        throw std::length_error("Too many rooted partitions");
                     bucket.push_back(o.partitions.size());
                     o.partitions.push_back({o.child_sets.size(), uint32_t(ids.size()), 1});
                     o.child_sets.insert(o.child_sets.end(), ids.begin(), ids.end());
                 }
             }
-            for (Id j : ch)
-                Bits().swap(live[j]);
-            live[i] = std::move(u);
+            // The canonical pool owns only its unique sets. Dispose of this
+            // family's proposed child storage before merging the next family.
+            family = PreparedFamily{};
         }
     }
     return o;
