@@ -19,4 +19,9 @@ bool cuda_triplet_matrix(const std::vector<Tree> &, size_t, const Config &, Matr
 std::unique_ptr<CudaFocus> make_cuda_focus(const Observations &, size_t, const Config &) {
     return nullptr;
 }
+std::unique_ptr<CudaPlacement> make_cuda_placement(
+    const PlacementIndexView &, const std::vector<Id> &,
+    const std::vector<PlacementBranch> &, const Config &) {
+    return nullptr;
+}
 } // namespace stelar

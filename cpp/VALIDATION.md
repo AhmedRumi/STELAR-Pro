@@ -406,3 +406,44 @@ See [README.md](README.md#options-and-compatibility) for the native exact-score
 policy, diagnostic TSV formats, dormant legacy selectors and the explicitly
 Java-backed consensus-only verifier. Normal native inference needs Python and
 the existing ASTRAL-Pro rooting executable, but no Java runtime or JNI library.
+
+## 2026-12-08: aggregate triplet placement in S3
+
+Production S3 and its partition-DP alternative now use aggregate triplet edge
+scoring. CPU placement uses incremental colour counts and a heavy/light
+backbone traversal. CUDA uses sparse backbone ranks, bounded child-count tiles
+and exact 128-bit reductions. Returned scores occupy O(backbone size) per query;
+the production partition-tree step remains UPGMA. The alternative retains its
+existing partition-DP construction. I1/I2, flags, edge order, RNG tie draws and
+the triplet objective are preserved.
+
+Executed validation:
+
+- Core, indexed-set, S4, S3 and new placement CPU oracles passed.
+- Every node's three aggregate scores, chosen edge and RNG state matched the
+  previous pair-table oracle on randomized multicopy/polytomy fixtures in I1/I2.
+- CUDA matched CPU on those fixtures and on a 65-species backbone under a
+  1 MiB device cap with query batches changing from 1 to 600 to 3. Both CPU
+  and CUDA also passed an independent closed-form aggregate-score case that
+  exceeds 64 bits, exercising the two-limb reductions.
+- The frozen implementation matched 32 CPU and 48 CPU/CUDA fixture comparisons,
+  including worker counts, cross-tree construction and the small-input fallback.
+- Both CPU and CUDA alternative-build tests passed, including unchanged
+  backbone/placement behavior and independent restricted-partition DP oracles.
+- Fresh sequential strict-CUDA I2 runs on estimated sim200_dup1_loss1 replicates
+  01–10 and 2000-taxon R1 matched the frozen executable in rooted output topology,
+  exact score, every weight-call split count, candidate count and RF (11/11).
+  Together with the historical controls, all 33 recorded comparisons passed.
+
+The final CUDA count tile targets 64 MiB, subject to the configured overall cap;
+one oversized row is allowed when it fits that cap. The CPU's 256 MiB state
+estimate is a worker-allocation target, not a process RSS limit. Placement
+workspaces are released before group construction and NNI. The normal and
+alternative CPU/CUDA executables have been rebuilt.
+
+[Fresh benchmark summary](validation/s3-placement-dp-20261208/benchmark/SUMMARY.md),
+[per-replicate results](validation/s3-placement-dp-20261208/benchmark/results.csv),
+[fixture comparisons](validation/s3-placement-dp-20261208/cuda-fixture-parity/results.json).
+Compilation, input preparation and correctness checks were outside timing;
+only one inference ran at a time. Peak GPU figures are process-attributed
+samples rather than exact allocation maxima.

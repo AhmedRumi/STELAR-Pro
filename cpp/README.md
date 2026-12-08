@@ -218,13 +218,22 @@ Input/output aliases, hard links and derived-artifact collisions are rejected.
   in non-strict mode; `--gpu-strict` reports the failure instead.
   Cross-tree canonical keys and their shared indexed forest must fit the checked
   resident-device budget; the full transition output is never allocated on GPU.
-- Focused s3 support uses selected-backbone slices, resident or bounded staged
-  observations, and reused scratch. Fixed-backbone placements batch at most
-  eight queries with a 16 MiB output target; results and RNG ties are consumed
-  in original taxon order. CUDA reuses selected-species uploads and a bounded
-  lazy species-to-partition posting cache, rather than allocating a global dense
-  index. I2 caches byte membership only for selected backbone species, not
-  global per-clade masks. No n³ triplet tensor is allocated.
+- Fixed-backbone s3 placement uses an exact triplet colour-count traversal,
+  following ASTRAL-Pro3's aggregate-scoring approach. It returns three totals
+  per internal node instead of two backbone-size-squared pair tables per taxon.
+  The CPU visits light children first and retains heavy-child counts, giving
+  O(m log m) species recolours for an m-species backbone; each membership change
+  updates the triplet totals in constant time. Independent queries share the
+  immutable distinct-species CSR and use at most 256 MiB of estimated colour
+  states (one oversized state is allowed). CUDA caches sparse backbone DFS
+  ranks per original child set and sums child-group counts with exact 128-bit
+  cooperative reductions. Child-by-node count tiles and small full caches use
+  a 64 MiB target (one child-count row can exceed it). Up to 512 queries share a batch, subject to a
+  16 MiB host result target and the configured device cap. Output is O(m) per
+  taxon. Neither I1 nor I2 builds a global species-pair or triplet tensor for
+  placement. Results and tie RNG draws are committed in original taxon order.
+  Placement workspaces are freed before partition UPGMA and NNI. The previous
+  pair-table implementation remains an independent test oracle.
   I1 CUDA cross-tree lookup confirms exact subset/residual masks;
   I2 verifies the same set relation through occurrence indexes.
   CUDA allocations, launches and copies are checked; buffers are released by

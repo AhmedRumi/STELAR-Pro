@@ -1751,7 +1751,22 @@ class CudaFocusImpl final : public CudaFocus {
         return answers;
     }
 };
+#include "placement.cuh"
 } // namespace
+std::unique_ptr<CudaPlacement> make_cuda_placement(
+    const PlacementIndexView &index, const std::vector<Id> &backbone,
+    const std::vector<PlacementBranch> &branches, const Config &cfg) {
+    if (!cuda_available())
+        return nullptr;
+    try {
+        return std::make_unique<CudaPlacementImpl>(index, backbone, branches, cfg);
+    } catch (const std::exception &e) {
+        if (cfg.gpu_strict)
+            throw;
+        log(cfg, std::string("CUDA aggregate placement unavailable; exact CPU placement: ") + e.what());
+        return nullptr;
+    }
+}
 std::unique_ptr<CudaFocus> make_cuda_focus(const Observations &obs, size_t n, const Config &cfg) {
     if (!cuda_available())
         return nullptr;

@@ -5,6 +5,13 @@ production backbone recipe and its bounded candidate streaming. This isolated
 experiment changes the partition trees inside native s3 (Java S6). Run this
 executable with `--search-space s3`.
 
+The 2026-12-08 rebuild also inherits production's aggregate triplet placement:
+incremental CPU colour counts or bounded CUDA child-group reductions, with
+O(backbone size) returned scores per query. Placements preserve the previous
+triplet objective and tie RNG. Production still builds its partition trees
+with UPGMA; this existing experimental executable retains its defining local
+partition-DP recipe.
+
 `--intersection I1|I2` is available; **I2 is the default**. The selection is
 forwarded to backbone DPs, every partition DP, final DP, focused placements and
 optional CUDA cross-tree construction. Both standard CPU/CUDA executable paths

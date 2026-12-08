@@ -1,4 +1,4 @@
-// Generated temporary overlay of s6.cpp SHA256 8056b63a19b548e398336192676e04c5789ede38c1603a9b938d9cfbe484c83e
+// Generated temporary overlay of s6.cpp SHA256 469527d974be75a48f8917b3bd2978b2750ce22bdd0c194cb06c6d71e874ffdc
 #include "stelar/core.hpp"
 
 #include <array>
@@ -124,7 +124,7 @@ struct GreedyTree {
     }
 };
 
-Id locate(GreedyTree &tree, Id x, const Focus &focus, JavaRandom &random) {
+[[maybe_unused]] Id locate(GreedyTree &tree, Id x, const Focus &focus, JavaRandom &random) {
     const size_t m = focus.selected.size();
     std::vector<Id> local(focus.n, none);
     for (Id i = 0; i < m; ++i)
@@ -188,6 +188,58 @@ Id locate(GreedyTree &tree, Id x, const Focus &focus, JavaRandom &random) {
     if (ties.empty())
         throw std::runtime_error("S3 has no placement edge");
     return ties[random.next_int(static_cast<int>(ties.size()))];
+}
+
+// The aggregate scorer supplies the same three child-group totals as locate,
+// without materializing any backbone-pair table. Keep the original preorder
+// and tie list so consuming results in query order preserves the Java RNG.
+std::vector<Id> placement_edges(const GreedyTree &tree,
+                                const std::vector<PlacementNodeTotals> &totals) {
+    if (totals.size() != tree.nodes.size())
+        throw std::invalid_argument("S3 placement returned an invalid node count");
+    std::vector<Score> pairs(tree.nodes.size(), 0);
+    for (Id id : tree.postorder) {
+        const GreedyNode &node = tree.nodes[id];
+        if (!node.leaf())
+            pairs[id] = pairs[node.left] + pairs[node.right] + totals[id][0];
+    }
+    Score best = 0;
+    bool found = false;
+    std::vector<Id> ties;
+    std::vector<std::pair<Id, Score>> stack{{tree.root, 0}};
+    while (!stack.empty()) {
+        const auto entry = stack.back();
+        stack.pop_back();
+        const Id id = entry.first;
+        const GreedyNode &node = tree.nodes[id];
+        const Score delta = entry.second + pairs[id];
+        if (!found || delta > best) {
+            found = true;
+            best = delta;
+            ties.clear();
+            ties.push_back(id);
+        } else if (delta == best)
+            ties.push_back(id);
+        if (!node.leaf()) {
+            stack.emplace_back(node.right, entry.second + totals[id][2] + pairs[node.left]);
+            stack.emplace_back(node.left, entry.second + totals[id][1] + pairs[node.right]);
+        }
+    }
+    if (ties.empty() || ties.size() > INT_MAX)
+        throw std::runtime_error("S3 has an invalid placement edge set");
+    return ties;
+}
+
+std::vector<PlacementBranch> placement_branches(const GreedyTree &tree) {
+    std::vector<PlacementBranch> branches(tree.nodes.size());
+    for (Id id : tree.postorder) {
+        const GreedyNode &node = tree.nodes[id];
+        if (!node.leaf()) {
+            const GreedyNode &left = tree.nodes[node.left], &right = tree.nodes[node.right];
+            branches[id] = {left.lo, left.hi, right.lo, right.hi};
+        }
+    }
+    return branches;
 }
 
 // Immutable CSR child memberships are shared by the bounded mutable NNI states.
@@ -340,6 +392,177 @@ template <class Count> class ColourState final : public ColourStateBase {
         return totals;
     }
 };
+
+// Aggregate rooted-triplet support at backbone nodes without constructing an
+// m-by-m table for each placed taxon. A colour denotes one child of a backbone
+// vertex; the queried taxon is a fixed third colour. The species memberships
+// are the same duplicate-invariant observations used by the exact scorer.
+struct PlacementStateBase {
+    virtual ~PlacementStateBase() = default;
+    virtual std::vector<PlacementNodeTotals> evaluate(const GreedyTree &, Id) = 0;
+};
+
+template <class Count> class PlacementState final : public PlacementStateBase {
+    struct PartCounts {
+        uint64_t total[2]{0, 0};
+        uint64_t focused[2]{0, 0};
+        uint32_t focus_count = 0;
+    };
+
+    const ColourIndex &index;
+    std::vector<Count> left, right;
+    std::vector<uint8_t> focus_child;
+    std::vector<PartCounts> parts;
+    std::vector<int8_t> colours;
+    GroupScores totals{{0, 0, 0}};
+
+    void change_member(Id child, int colour, int sign) {
+        Id part = index.part_of_child[child];
+        PartCounts &p = parts[part];
+        // An observation without x supplies no triplet relevant to placing x.
+        if (!p.focus_count)
+            return;
+        // For child counts a_j,b_j,x_j, the three partition contributions are
+        // sum_j a_j*b_j*(X-x_j), sum_j a_j*x_j*(B-b_j), and
+        // sum_j b_j*x_j*(A-a_j). The expressions below are their exact
+        // one-membership finite differences. X may exceed one when several
+        // original speciation children contain a copy of the queried species.
+        uint64_t a = left[child], b = right[child], x = focus_child[child];
+        SignedScore factor = SignedScore(sign) * index.frequency[part];
+        if (colour == 0) {
+            totals[0] += factor * b * (p.focus_count - x);
+            totals[1] += factor * x * (p.total[1] - b);
+            totals[2] += factor * (p.focused[1] - b * x);
+            if (sign > 0)
+                ++left[child];
+            else
+                --left[child];
+        } else {
+            totals[0] += factor * a * (p.focus_count - x);
+            totals[1] += factor * (p.focused[0] - a * x);
+            totals[2] += factor * x * (p.total[0] - a);
+            if (sign > 0)
+                ++right[child];
+            else
+                --right[child];
+        }
+        if (sign > 0) {
+            ++p.total[colour];
+            p.focused[colour] += x;
+        } else {
+            --p.total[colour];
+            p.focused[colour] -= x;
+        }
+    }
+
+    void recolour(const GreedyTree &tree, Id node, int after) {
+        const GreedyNode &subtree = tree.nodes[node];
+        for (uint32_t pos = subtree.lo; pos < subtree.hi; ++pos) {
+            int before = colours[pos];
+            if (before == after)
+                continue;
+            Id taxon = tree.leaves[pos];
+            for (uint64_t at = index.offsets[taxon]; at < index.offsets[taxon + 1]; ++at) {
+                Id child = index.memberships[at];
+                if (before >= 0)
+                    change_member(child, before, -1);
+                if (after >= 0)
+                    change_member(child, after, 1);
+            }
+            colours[pos] = static_cast<int8_t>(after);
+        }
+    }
+
+  public:
+    explicit PlacementState(const ColourIndex &ix)
+        : index(ix), left(ix.part_of_child.size(), 0), right(ix.part_of_child.size(), 0),
+          focus_child(ix.part_of_child.size(), 0), parts(ix.frequency.size()) {}
+
+    std::vector<PlacementNodeTotals> evaluate(const GreedyTree &tree, Id x) override {
+        if (x >= index.taxa)
+            throw std::out_of_range("S3 placement query outside species registry");
+        if (tree.leaves.size() > std::numeric_limits<Count>::max())
+            throw std::length_error("S3 placement colour count is too narrow for backbone");
+        // Allocate query-sized scratch before modifying reusable colour counts.
+        std::vector<PlacementNodeTotals> result(tree.nodes.size(), {{0, 0, 0}});
+        struct Frame {
+            Id node;
+            bool keep;
+            uint8_t stage;
+        };
+        std::vector<Frame> stack;
+        stack.reserve(tree.nodes.size());
+        colours.assign(tree.leaves.size(), int8_t(-1));
+        for (Id taxon : tree.leaves)
+            if (taxon == x)
+                throw std::invalid_argument("S3 placement query is already in backbone");
+        for (uint64_t at = index.offsets[x]; at < index.offsets[x + 1]; ++at) {
+            Id child = index.memberships[at];
+            focus_child[child] = 1;
+            ++parts[index.part_of_child[child]].focus_count;
+        }
+        stack.push_back({tree.root, false, 0});
+        while (!stack.empty()) {
+            Frame frame = stack.back();
+            const GreedyNode &node = tree.nodes[frame.node];
+            if (node.leaf()) {
+                recolour(tree, frame.node, 0);
+                if (!frame.keep)
+                    recolour(tree, frame.node, -1);
+                stack.pop_back();
+                continue;
+            }
+            const GreedyNode &l = tree.nodes[node.left];
+            const GreedyNode &r = tree.nodes[node.right];
+            const bool heavy_left = l.hi - l.lo >= r.hi - r.lo;
+            const Id heavy = heavy_left ? node.left : node.right;
+            const Id light = heavy_left ? node.right : node.left;
+            if (frame.stage == 0) {
+                stack.back().stage = 1;
+                stack.push_back({light, false, 0});
+            } else if (frame.stage == 1) {
+                stack.back().stage = 2;
+                stack.push_back({heavy, true, 0});
+            } else {
+                // All active species now belong to this vertex: heavy in
+                // colour 0 and light in colour 1. At most the lighter subtree
+                // is recoloured at each level, so each backbone species moves
+                // O(log m) times even when the backbone is very unbalanced.
+                recolour(tree, light, 1);
+                result[frame.node] = {{Score(totals[0]),
+                                       Score(totals[heavy_left ? 1 : 2]),
+                                       Score(totals[heavy_left ? 2 : 1])}};
+                recolour(tree, light, 0);
+                if (!frame.keep)
+                    recolour(tree, frame.node, -1);
+                stack.pop_back();
+            }
+        }
+        for (uint64_t at = index.offsets[x]; at < index.offsets[x + 1]; ++at) {
+            Id child = index.memberships[at];
+            focus_child[child] = 0;
+            --parts[index.part_of_child[child]].focus_count;
+        }
+        if (totals != GroupScores{{0, 0, 0}})
+            throw std::logic_error("S3 placement failed to release colour state");
+        return result;
+    }
+};
+
+size_t placement_state_bytes(const ColourIndex &index, size_t backbone_taxa) {
+    // Part sums can exceed the number of selected species when child sets
+    // overlap, whereas one child's colour count is bounded by backbone size.
+    const size_t count_bytes = backbone_taxa <= UINT16_MAX ? sizeof(uint16_t) : sizeof(uint32_t);
+    return index.part_of_child.size() * (2 * count_bytes + sizeof(uint8_t)) +
+           index.frequency.size() * 40 + backbone_taxa * sizeof(int8_t);
+}
+
+std::unique_ptr<PlacementStateBase> make_placement_state(const ColourIndex &index,
+                                                       size_t backbone_taxa) {
+    if (backbone_taxa <= UINT16_MAX)
+        return std::make_unique<PlacementState<uint16_t>>(index);
+    return std::make_unique<PlacementState<uint32_t>>(index);
+}
 
 int nni_choice(const GreedyTree &tree, Id parent, ColourStateBase &scorer) {
     const GreedyNode &node = tree.nodes[parent];
@@ -883,22 +1106,16 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
     }
     const Observations &observed = shared_observations ? *shared_observations : owned_observations;
     ColourIndex colour(observed, n);
-    std::unique_ptr<CudaFocus> gpu;
+    bool use_cuda = false;
     if (cfg.compute != Config::CPU) {
         std::string reason;
-        if (cuda_available(&reason)) {
-            try {
-                gpu = make_cuda_focus(observed, n, cfg);
-            } catch (const std::exception &error) {
-                if (cfg.gpu_strict)
-                    throw;
-                log(cfg, std::string("S3 CUDA focus unavailable; CPU fallback: ") + error.what());
-            }
-        } else if (cfg.gpu_strict)
+        use_cuda = cuda_available(&reason);
+        if (!use_cuda && cfg.gpu_strict)
             throw std::runtime_error(reason);
     }
     log(cfg, "S3 subset-local duplication scope: " + std::to_string(disco.trees.size()) +
-                 " observed components retained; " + (gpu ? "CUDA" : "CPU") + " placements");
+                 " observed components retained; aggregate triplet placements (" +
+                 (use_cuda ? "CUDA" : "CPU") + ")");
     log(cfg, "Temporary S3: partition trees use subset-local triplet DP");
     JavaRandom random(cfg.seed);
     std::vector<Tree> proposals;
@@ -921,34 +1138,67 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
         std::vector<std::vector<Id>> groups(edges.size());
         for (Id i = 0; i < edges.size(); ++i)
             edge_id[edges[i]] = i;
-        const std::vector<Id> backbone_taxa = tree.leaves;
         auto start = std::chrono::steady_clock::now();
-        constexpr size_t placement_budget = size_t(16) << 20;
-        const size_t max_cells = placement_budget / (2 * sizeof(uint64_t));
-        const size_t batch_size = m > max_cells / m
-                                      ? 1
-                                      : std::max<size_t>(1, std::min<size_t>(8, max_cells / (m * m)));
-        for (size_t at = m; at < n; at += batch_size) {
-            const size_t count = std::min(batch_size, n - at);
-            std::vector<Id> queries(order.begin() + at, order.begin() + at + count);
-            std::vector<Focus> focused;
-            if (gpu)
-                focused = gpu->focus_batch(queries, backbone_taxa);
-            else {
-                focused.resize(count);
-                parallel_for(count, cfg.threads, [&](size_t i) {
-                    focused[i] = cpu_focus(observed, n, queries[i], backbone_taxa);
-                });
+        {
+            const PlacementIndexView view{colour.taxa, colour.parts, colour.part_of_child,
+                                          colour.memberships, colour.offsets, colour.frequency};
+            std::unique_ptr<CudaPlacement> gpu;
+            if (use_cuda) {
+                try {
+                    gpu = make_cuda_placement(view, tree.leaves, placement_branches(tree), cfg);
+                    if (!gpu && cfg.gpu_strict)
+                        throw std::runtime_error("S3 CUDA aggregate placement unavailable");
+                } catch (const std::exception &error) {
+                    if (cfg.gpu_strict)
+                        throw;
+                    log(cfg, std::string("S3 CUDA aggregate placement unavailable; CPU fallback: ") +
+                                 error.what());
+                }
             }
-            if (focused.size() != count)
-                throw std::runtime_error("S3 CUDA placement batch returned an invalid size");
-            // Placement scores are independent on the fixed backbone. Consume
-            // results in original taxon order to preserve every RNG tie draw.
-            for (size_t i = 0; i < count; ++i) {
-                const Id edge = locate(tree, queries[i], focused[i], random);
-                groups[edge_id[edge]].push_back(queries[i]);
+            // Independent queries share immutable memberships. Bound mutable
+            // colour states by RAM and returned node totals by a separate quota.
+            constexpr size_t state_budget = size_t(256) << 20;
+            constexpr size_t result_budget = size_t(16) << 20;
+            const size_t per_state = std::max<size_t>(1, placement_state_bytes(colour, m));
+            const size_t workers = std::min<size_t>(std::max(1, cfg.threads),
+                std::min(std::max<size_t>(1, n - m), std::max<size_t>(1, state_budget / per_state)));
+            std::vector<std::unique_ptr<PlacementStateBase>> scorers;
+            if (!gpu)
+                for (size_t i = 0; i < workers; ++i)
+                    scorers.push_back(make_placement_state(colour, m));
+            const size_t per_result = std::max<size_t>(1, tree.nodes.size() *
+                                                           sizeof(PlacementNodeTotals));
+            const size_t batch_size = std::max<size_t>(1, std::min<size_t>(
+                gpu ? 512 : workers * 8, result_budget / per_result));
+            log(cfg, "S3 placement scorer: " + std::string(gpu ? "CUDA node aggregates" :
+                "CPU incremental colour DP") + "; " + std::to_string(gpu ? 0 : workers) +
+                " CPU states; query batch " + std::to_string(batch_size));
+            for (size_t at = m; at < n; at += batch_size) {
+                const size_t count = std::min(batch_size, n - at);
+                std::vector<Id> queries(order.begin() + at, order.begin() + at + count);
+                std::vector<std::vector<Id>> best_edges(count);
+                if (gpu) {
+                    auto totals = gpu->evaluate(queries);
+                    if (totals.size() != count)
+                        throw std::runtime_error("S3 CUDA placement returned an invalid batch");
+                    parallel_for(count, cfg.threads, [&](size_t i) {
+                        best_edges[i] = placement_edges(tree, totals[i]);
+                    });
+                } else {
+                    parallel_for(workers, static_cast<int>(workers), [&](size_t worker) {
+                        for (size_t i = worker; i < count; i += workers)
+                            best_edges[i] = placement_edges(tree, scorers[worker]->evaluate(tree, queries[i]));
+                    });
+                }
+                // Query scores are independent; preserve RNG rejection draws
+                // and group insertion order by committing in original order.
+                for (size_t i = 0; i < count; ++i) {
+                    const auto &ties = best_edges[i];
+                    const Id edge = ties[random.next_int(static_cast<int>(ties.size()))];
+                    groups[edge_id[edge]].push_back(queries[i]);
+                }
             }
-        }
+        } // Placement states/device buffers have no readers during UPGMA or NNI.
         s3_elapsed(cfg, "fixed-backbone placements", start);
         start = std::chrono::steady_clock::now();
         // Each partition DP releases its restricted forest before scoring.

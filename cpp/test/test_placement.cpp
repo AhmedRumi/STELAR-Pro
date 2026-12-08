@@ -1,0 +1,262 @@
+// Check aggregate placement against the previous explicit triplet-pair oracle.
+#include "../src/s6.cpp"
+#include <cassert>
+#include <iostream>
+
+using namespace stelar;
+
+namespace {
+Id aggregate_edge(const GreedyTree &tree, const std::vector<PlacementNodeTotals> &totals,
+                  JavaRandom &rng) {
+    SignedScore best = 0;
+    bool found = false;
+    std::vector<Id> ties;
+    std::vector<std::pair<Id, SignedScore>> stack{{tree.root, 0}};
+    while (!stack.empty()) {
+        auto entry = stack.back();
+        stack.pop_back();
+        Id id = entry.first;
+        SignedScore score = entry.second;
+        if (!found || score > best) {
+            found = true;
+            best = score;
+            ties.assign(1, id);
+        } else if (score == best)
+            ties.push_back(id);
+        const auto &node = tree.nodes[id];
+        if (!node.leaf()) {
+            stack.emplace_back(node.right, score + SignedScore(totals[id][2]) -
+                                                       SignedScore(totals[id][0]));
+            stack.emplace_back(node.left, score + SignedScore(totals[id][1]) -
+                                                      SignedScore(totals[id][0]));
+        }
+    }
+    return ties[rng.next_int(static_cast<int>(ties.size()))];
+}
+
+void check_placement(Intersection mode, bool gpu) {
+    Registry registry;
+    std::vector<Tree> genes;
+    for (const char *text : {"(((a,b,c)S,(a,d,e)S,(b,f,g)S)S,h)S;",
+                             "((((a,b)S,(a,c)S)D,d)S,((e,f)S,(g,h)S)S)S;",
+                             "(a,b,c,d,e,f,g,h)S;", "((a,d,e)S,(b,c,f)S,(a,g,h)S)S;",
+                             "(((a,b)S,(c,d)S)S,((e,f)S,(g,h)S)S)S;"})
+        genes.push_back(parse_newick(text, registry));
+    // Exercise observation multiplicities as well as unique partitions.
+    genes.push_back(genes[0]);
+    genes.push_back(genes[1]);
+    Observations observed = build_observations(genes, mode);
+    ColourIndex index(observed, registry.size());
+    PlacementState<uint16_t> narrow(index);
+    PlacementState<uint32_t> wide(index);
+    JavaRandom shape_rng(7788);
+    for (int trial = 0; trial < 80; ++trial) {
+        std::vector<Id> selected(registry.size());
+        std::iota(selected.begin(), selected.end(), 0);
+        shape_rng.shuffle(selected);
+        const size_t m = 3 + trial % 5;
+        GreedyTree tree(registry.size());
+        std::vector<Id> active;
+        for (size_t i = 0; i < m; ++i)
+            active.push_back(tree.leaf(selected[i]));
+        while (active.size() > 1) {
+            size_t first = shape_rng.next_int(static_cast<int>(active.size()));
+            Id a = active[first];
+            active.erase(active.begin() + first);
+            size_t second = shape_rng.next_int(static_cast<int>(active.size()));
+            Id b = active[second];
+            active.erase(active.begin() + second);
+            active.push_back(tree.joint(a, b));
+        }
+        tree.root = active[0];
+        tree.refresh();
+        std::unique_ptr<CudaPlacement> device;
+        std::vector<Id> queries(selected.begin() + m, selected.end());
+        std::vector<std::vector<PlacementNodeTotals>> device_scores;
+        if (gpu) {
+            Config cfg;
+            cfg.compute = Config::GPU;
+            cfg.gpu_strict = true;
+            cfg.quiet = true;
+            const PlacementIndexView view{index.taxa, index.parts, index.part_of_child,
+                                          index.memberships, index.offsets, index.frequency};
+            device = make_cuda_placement(view, tree.leaves, placement_branches(tree), cfg);
+            assert(device);
+            device_scores = device->evaluate(queries);
+            assert(device_scores.size() == queries.size());
+        }
+        for (int repeat = 0; repeat < 2; ++repeat)
+            for (size_t at = m; at < selected.size(); ++at) {
+                Id x = selected[at];
+                Focus focus = cpu_focus(observed, registry.size(), x, tree.leaves);
+                auto actual = narrow.evaluate(tree, x);
+                assert(actual == wide.evaluate(tree, x));
+                if (gpu)
+                    assert(actual == device_scores[at - m]);
+                for (Id id : tree.postorder) {
+                    const auto &node = tree.nodes[id];
+                    PlacementNodeTotals expected{{0, 0, 0}};
+                    if (!node.leaf()) {
+                        const auto &left = tree.nodes[node.left];
+                        const auto &right = tree.nodes[node.right];
+                        for (uint32_t ai = left.lo; ai < left.hi; ++ai)
+                            for (uint32_t bi = right.lo; bi < right.hi; ++bi) {
+                                Id a = tree.leaves[ai], b = tree.leaves[bi];
+                                expected[0] += focus.support(a, b, x, x);
+                                expected[1] += focus.support(x, a, b, x);
+                                expected[2] += focus.support(x, b, a, x);
+                            }
+                    }
+                    assert(actual[id] == expected);
+                }
+                JavaRandom old_rng(331 + trial), new_rng(331 + trial), production_rng(331 + trial);
+                const Id expected_edge = locate(tree, x, focus, old_rng);
+                assert(expected_edge == aggregate_edge(tree, actual, new_rng));
+                const auto ties = placement_edges(tree, actual);
+                assert(expected_edge == ties[production_rng.next_int(static_cast<int>(ties.size()))]);
+                assert(old_rng.state == new_rng.state);
+                assert(old_rng.state == production_rng.state);
+            }
+        if (gpu) {
+            // Replacement batches reuse immutable ranks but never old query scores.
+            std::reverse(queries.begin(), queries.end());
+            auto replacement = device->evaluate(queries);
+            for (size_t q = 0; q < queries.size(); ++q)
+                assert(replacement[q] == narrow.evaluate(tree, queries[q]));
+        }
+    }
+    // Zero observations must retain all-edge ties and reuse an empty state.
+    Observations empty(mode);
+    ColourIndex empty_index(empty, registry.size());
+    auto empty_state = make_placement_state(empty_index, 3);
+    GreedyTree tree(registry.size());
+    tree.root = tree.joint(tree.leaf(0), tree.joint(tree.leaf(1), tree.leaf(2)));
+    tree.refresh();
+    for (int repeat = 0; repeat < 5; ++repeat)
+        for (const auto &scores : empty_state->evaluate(tree, 3))
+            assert((scores == PlacementNodeTotals{{0, 0, 0}}));
+}
+
+void check_cuda_tiles() {
+    Registry registry;
+    for (Id i = 0; i < 84; ++i)
+        registry.add("s" + std::to_string(i));
+    JavaRandom rng(88441);
+    std::vector<Tree> genes;
+    for (int family = 0; family < 20; ++family) {
+        Tree gene;
+        std::vector<Id> active;
+        for (Id i = 0; i < registry.size(); ++i)
+            active.push_back(gene.add_leaf(i));
+        while (active.size() > 1) {
+            const size_t a = rng.next_int(static_cast<int>(active.size()));
+            const Id left = active[a];
+            active.erase(active.begin() + a);
+            const size_t b = rng.next_int(static_cast<int>(active.size()));
+            const Id right = active[b];
+            active.erase(active.begin() + b);
+            active.push_back(gene.add_internal({left, right}));
+        }
+        gene.root = active[0];
+        gene.index();
+        genes.push_back(std::move(gene));
+    }
+    std::vector<Id> selected(65);
+    std::iota(selected.begin(), selected.end(), 0);
+    GreedyTree tree(registry.size());
+    std::vector<Id> active;
+    for (Id taxon : selected)
+        active.push_back(tree.leaf(taxon));
+    while (active.size() > 1) {
+        const Id b = active.back(); active.pop_back();
+        const Id a = active.back(); active.pop_back();
+        active.insert(active.begin(), tree.joint(a, b));
+    }
+    tree.root = active[0];
+    tree.refresh();
+    for (Intersection mode : {Intersection::I1, Intersection::I2}) {
+        const Observations observed = build_observations(genes, mode);
+        const ColourIndex index(observed, registry.size());
+        auto cpu = make_placement_state(index, selected.size());
+        const PlacementIndexView view{index.taxa, index.parts, index.part_of_child,
+                                      index.memberships, index.offsets, index.frequency};
+        for (int cap : {1, 512}) {
+            Config cfg;
+            cfg.quiet = true;
+            cfg.gpu_strict = true;
+            cfg.gpu_treewalk_cap_mb = cap;
+            auto device = make_cuda_placement(view, tree.leaves, placement_branches(tree), cfg);
+            assert(device);
+            for (size_t size : {size_t(1), size_t(600), size_t(3)}) {
+                std::vector<Id> queries;
+                for (size_t q = 0; q < size; ++q)
+                    queries.push_back(65 + (q % 19));
+                const auto scores = device->evaluate(queries);
+                assert(scores.size() == queries.size());
+                for (size_t q = 0; q < queries.size(); ++q)
+                    assert(scores[q] == cpu->evaluate(tree, queries[q]));
+            }
+        }
+    }
+}
+
+void check_wide_placement(bool gpu) {
+    // Stress overlapping observation children and frequencies directly. This
+    // isolates >64-bit aggregate reduction without a gigantic input forest.
+    constexpr size_t m = 256, copies = 1024;
+    GreedyTree tree(m + 1);
+    std::vector<Id> active;
+    for (Id taxon = 0; taxon < m; ++taxon)
+        active.push_back(tree.leaf(taxon));
+    while (active.size() > 1) {
+        std::vector<Id> next;
+        for (size_t at = 0; at < active.size(); at += 2)
+            next.push_back(tree.joint(active[at], active[at + 1]));
+        active.swap(next);
+    }
+    tree.root = active[0];
+    tree.refresh();
+    for (Intersection mode : {Intersection::I1, Intersection::I2}) {
+        Observations observed(mode);
+        const Id full = observed.sets.intern(full_set(m + 1));
+        observed.child_sets.assign(copies, full);
+        observed.partitions.push_back({0, copies, UINT32_MAX});
+        const ColourIndex index(observed, m + 1);
+        auto cpu = make_placement_state(index, m);
+        const auto totals = cpu->evaluate(tree, m);
+        const Score factor = Score(UINT32_MAX) * copies * (copies - 1);
+        for (Id id : tree.postorder) {
+            const GreedyNode &node = tree.nodes[id];
+            const Score expected = node.leaf() ? 0 : factor *
+                (tree.nodes[node.left].hi - tree.nodes[node.left].lo) *
+                (tree.nodes[node.right].hi - tree.nodes[node.right].lo);
+            assert((totals[id] == PlacementNodeTotals{{expected, expected, expected}}));
+        }
+        assert(totals[tree.root][0] > UINT64_MAX);
+        if (gpu) {
+            Config cfg;
+            cfg.quiet = true;
+            cfg.gpu_strict = true;
+            const PlacementIndexView view{index.taxa, index.parts, index.part_of_child,
+                                          index.memberships, index.offsets, index.frequency};
+            auto device = make_cuda_placement(view, tree.leaves, placement_branches(tree), cfg);
+            assert(device && device->evaluate({m})[0] == totals);
+        }
+    }
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    const bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
+    std::string reason;
+    if (gpu && !cuda_available(&reason)) {
+        std::cerr << "SKIP: " << reason << '\n';
+        return 77;
+    }
+    check_placement(Intersection::I1, gpu);
+    check_placement(Intersection::I2, gpu);
+    if (gpu)
+        check_cuda_tiles();
+    check_wide_placement(gpu);
+    std::cout << "aggregate placement: exact node scores, edge ties, RNG and reuse pass\n";
+}

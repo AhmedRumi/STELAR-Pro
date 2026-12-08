@@ -268,4 +268,25 @@ class CudaFocus {
 };
 std::unique_ptr<CudaFocus> make_cuda_focus(const Observations &, size_t, const Config &);
 Focus cpu_focus(const Observations &, size_t, Id, const std::vector<Id> &);
+// A fixed rooted backbone needs only three aggregate triplet counts per
+// internal node. Leaf entries have empty child intervals and zero scores.
+using PlacementNodeTotals = std::array<Score, 3>;
+struct PlacementBranch {
+    uint32_t left_lo = 0, left_hi = 0, right_lo = 0, right_hi = 0;
+};
+struct PlacementIndexView {
+    size_t taxa;
+    const std::vector<Id> &parts, &part_of_child, &memberships;
+    const std::vector<uint64_t> &offsets;
+    const std::vector<uint32_t> &frequency;
+};
+class CudaPlacement {
+  public:
+    virtual ~CudaPlacement() = default;
+    virtual std::vector<std::vector<PlacementNodeTotals>> evaluate(
+        const std::vector<Id> &queries) = 0;
+};
+std::unique_ptr<CudaPlacement> make_cuda_placement(
+    const PlacementIndexView &, const std::vector<Id> &backbone_leaves,
+    const std::vector<PlacementBranch> &, const Config &);
 } // namespace stelar
