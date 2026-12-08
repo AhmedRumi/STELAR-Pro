@@ -31,3 +31,6 @@ native/.build-stamp
 native/.s6-cpu-build-stamp
 native/.build.log
 ASTER-Linux/bin/
+
+# Built per machine by scripts/build_prepare_gdl_input_fast.sh
+scripts/bin/
