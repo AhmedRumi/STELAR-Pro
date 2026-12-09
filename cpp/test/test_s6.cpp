@@ -280,6 +280,8 @@ void check_full_path(Intersection mode) {
     Config parallel = serial;
     parallel.threads = 3;
     auto three = generate_s6(genes, registry, parallel);
+    parallel.threads = 16;
+    auto sixteen = generate_s6(genes, registry, parallel);
     auto observed = build_observations(genes, serial.intersection, parallel.threads);
     observed.sets.freeze();
     auto reused = generate_s6(genes, registry, parallel, &observed);
@@ -292,12 +294,13 @@ void check_full_path(Intersection mode) {
         rejected = true;
     }
     assert(rejected);
-    assert(one.size() == 2 && three.size() == 2);
+    assert(one.size() == 2 && three.size() == 2 && sixteen.size() == 2);
     for (size_t round = 0; round < one.size(); ++round) {
         assert(one[round].binary());
         assert(one[round].leaves.size() == registry.size());
         assert(cardinality(one[round].taxa()) == registry.size());
         assert(newick(one[round], registry) == newick(three[round], registry));
+        assert(newick(one[round], registry) == newick(sixteen[round], registry));
         assert(newick(one[round], registry) == newick(reused[round], registry));
     }
     assert(newick(genes.front(), registry, true) == original);
@@ -311,9 +314,18 @@ void check_full_path(Intersection mode) {
 
 int main() {
     for (auto [n, expected] : std::vector<std::pair<size_t, int>>{
-             {1, 20}, {99, 151}, {100, 152}, {101, 153}, {200, 236},
-             {201, 236}, {2000, 1000}, {2001, 1001}, {1000000, 39883}})
+             {1, 20}, {99, 85}, {100, 86}, {101, 86}, {200, 128},
+             {201, 128}, {2000, 510}, {2001, 510}, {1000000, 19951}})
         assert(nni_move_limit(n) == expected);
+    Config workers;
+    workers.threads = 32;
+    assert(nni_worker_count(99, workers) == 1);
+    assert(nni_worker_count(100, workers) == 16);
+    workers.threads = 7;
+    assert(nni_worker_count(2000, workers) == 7);
+    Config gpu_budget;
+    assert(gpu_budget.gpu_treewalk_cap_mb == 0);
+    assert(gpu_budget.gpu_occupancy == .75);
     check_deltas_and_colours();
     check_group_matrices();
     check_completion_streaming();

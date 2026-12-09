@@ -582,15 +582,19 @@ int nni_choice(const GreedyTree &tree, Id parent, ColourStateBase &scorer) {
 }
 
 int nni_move_limit(size_t taxa) {
-    // Restore the original pre-preprocessing-change search budget exactly.
+    // Limit accepted improving moves per full guide; stop early at a local optimum.
     const double n = double(taxa);
-    return 20 + static_cast<int>(2 * std::sqrt(n) * std::log(n) / std::log(2.0));
+    return 20 + static_cast<int>(std::sqrt(n) * std::log(n) / std::log(2.0));
+}
+
+int nni_worker_count(size_t taxa, const Config &cfg) {
+    return taxa >= 100 ? std::max(1, std::min(16, cfg.threads)) : 1;
 }
 
 void refine_nni(GreedyTree &tree, const ColourIndex &index, const Config &cfg) {
     const size_t n = index.taxa;
     const int limit = nni_move_limit(n);
-    const int workers = n >= 100 ? std::max(1, std::min(3, cfg.threads)) : 1;
+    const int workers = nni_worker_count(n, cfg);
     std::vector<std::unique_ptr<ColourStateBase>> scorers;
     for (int i = 0; i < workers; ++i) {
         if (n <= UINT16_MAX)

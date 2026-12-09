@@ -155,7 +155,7 @@ void help() {
            "  --seeds N               Compatibility hash setting (sets also checked exactly)\n"
            "  --no-gpu-batch | --gpu-batch-size N | --gpu-batches N\n"
            "  --gpu-vram-occupancy-factor F | --gpu-vram-control-factor F\n"
-           "  --gpu-treewalk-vram-cap-mb N | --gpu-sim-vram-cap-mb N\n"
+           "  --gpu-treewalk-vram-cap-mb N | --gpu-sim-vram-cap-mb N (0 = available VRAM, default)\n"
            "  --gpu-progress-interval F | --gpu-dist-tile-size N\n"
            "  --gpu-dp-state-space-construction-output-cap SIZE\n"
            "  --gpu-dp-state-space-progress-time-interval F\n"
@@ -469,7 +469,7 @@ Config parse(int argc, char **argv) {
             c.verbosity = 3;
     }
     if (c.threads < 1 || c.seeds < 1 || c.rounds < 1 || c.gpu_batch_size < 0 || c.gpu_batches < 0 ||
-        c.gpu_sim_cap_mb < 1 || c.gpu_treewalk_cap_mb < 1 || c.gpu_tile < 0 ||
+        c.gpu_sim_cap_mb < 0 || c.gpu_treewalk_cap_mb < 0 || c.gpu_tile < 0 ||
         c.gpu_occupancy <= 0 || c.gpu_occupancy > 1 || c.gpu_control < 0 || c.gpu_progress < 0 ||
         c.gpu_dp_steps < 1 || c.gpu_dp_progress < 0)
         throw std::invalid_argument("Invalid positive count or GPU memory limit");
@@ -843,10 +843,11 @@ int execute(Config cfg) {
     TempFile resolved, tagged;
     std::string preprocessing = cfg.input;
     std::error_code backend_error;
-    const bool bounded_s3 = cfg.mode == 3 && !cfg.score_only && !cfg.option("--tagged-input") &&
+    const bool bounded_preprocessing = (cfg.mode == 2 || cfg.mode == 3) &&
+        !cfg.score_only && !cfg.option("--tagged-input") &&
         cfg.gene_map.empty() && fs::equivalent(cfg.astral_executable,
             repository_root() / "ASTER-Linux/bin/astral-pro3", backend_error);
-    if (bounded_s3) {
+    if (bounded_preprocessing) {
         stelar::preprocessing::run(cfg.input, tagged.path, cfg);
         preprocessing = tagged.path;
     } else if (!cfg.score_only && !cfg.option("--tagged-input")) {
@@ -856,7 +857,7 @@ int execute(Config cfg) {
                      resolved.path});
         preprocessing = resolved.path;
     }
-    if (!bounded_s3 && !cfg.option("--tagged-input")) {
+    if (!bounded_preprocessing && !cfg.option("--tagged-input")) {
         log(cfg, "Preprocessing: ASTRAL-Pro rooting/tagging");
         tag_input(cfg, preprocessing, tagged.path);
         preprocessing = tagged.path;

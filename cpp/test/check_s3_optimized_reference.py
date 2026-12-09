@@ -59,6 +59,9 @@ def main():
              ("s2-exhaustive-cross", scope, True, ["--exhaustive", "--cross-tree-splits"]),
              ("s3-fallback", scope, True, [])]
     cases += [(f"s3-{n}", inputs / f"n{n}.trees", False, []) for n in (101, 129, 201)]
+    cases += [("s2-raw", inputs / "n101.trees", False, []),
+              ("s2-raw-exhaustive-cross", inputs / "n101.trees", False,
+               ["--exhaustive", "--cross-tree-splits"])]
     cases += [("s3-129-cross", inputs / "n129.trees", False,
                ["--cross-tree-splits", "--gpu-dp-state-space-construction-output-cap", "12"])]
     rows = []

@@ -22,6 +22,8 @@ struct U128 {
 static_assert(sizeof(U128) == 16, "two-limb score layout");
 
 void check(cudaError_t e, const char *what) {
+    if (e == cudaErrorMemoryAllocation)
+        throw CudaMemoryError(std::string("CUDA ") + what + ": " + cudaGetErrorString(e));
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("CUDA ") + what + ": " + cudaGetErrorString(e));
 }
@@ -103,8 +105,30 @@ size_t budget(const Config &cfg, int cap_mb = 0) {
     if (cap_mb > 0)
         bytes = std::min(bytes, multiply_size(size_t(cap_mb), size_t(1) << 20));
     if (bytes < (size_t(1) << 20))
-        throw std::runtime_error("less than 1 MiB available within CUDA memory budget");
+        throw CudaMemoryError("less than 1 MiB available within CUDA memory budget");
     return bytes;
+}
+size_t placement_budget(const Config &cfg) {
+    // S3's default placement path may use free VRAM rather than the old fixed
+    // 512 MiB ceiling. Leave the occupancy policy of S1/S2 and non-placement
+    // CUDA stages unchanged; an explicit user occupancy factor still wins.
+    if (cfg.mode == 3 && cfg.gpu_treewalk_cap_mb == 0 &&
+        !cfg.option("--gpu-vram-occupancy-factor")) {
+        Config placement = cfg;
+        placement.gpu_occupancy = 1.0;
+        return budget(placement);
+    }
+    return budget(cfg, cfg.gpu_treewalk_cap_mb);
+}
+size_t similarity_budget(const Config &cfg) {
+    // Without an explicit cap or occupancy override, stage against currently
+    // free VRAM. budget() still reserves 2% for CUDA/runtime allocations.
+    if (cfg.gpu_sim_cap_mb == 0 && !cfg.option("--gpu-vram-occupancy-factor")) {
+        Config similarity = cfg;
+        similarity.gpu_occupancy = 1.0;
+        return budget(similarity);
+    }
+    return budget(cfg, cfg.gpu_sim_cap_mb);
 }
 using GSet = SetPool::Record;
 using GPart = Observation;
@@ -1106,7 +1130,7 @@ bool cuda_triplet_matrix(const std::vector<Tree> &trees, size_t n, const Config 
     output = Matrix(n);
     if (n < 2 || trees.empty())
         return true;
-    size_t limit = budget(cfg, cfg.gpu_sim_cap_mb), pairs = output.values.size();
+    size_t limit = similarity_budget(cfg), pairs = output.values.size();
     size_t tile = std::min(pairs, std::max(size_t(1), (limit / 3) / (2 * sizeof(U64))));
     // gpu_tile is the edge length of the pair output tile; zero selects budget.
     if (cfg.gpu_tile > 0)
@@ -1149,8 +1173,7 @@ bool cuda_triplet_matrix(const std::vector<Tree> &trees, size_t n, const Config 
         size_t estimate = sizeof(SimTree) + k * (sizeof(Id) + sizeof(uint32_t)) +
                           multiply_size(length, levels * sizeof(U64));
         if (estimate > limit * 2 / 3)
-            throw std::runtime_error("one similarity tree exceeds CUDA staging cap; use CPU or "
-                                     "raise --gpu-sim-vram-cap-mb");
+            throw CudaMemoryError("one similarity tree exceeds available CUDA staging memory");
         if (!batch.trees.empty() && batch.bytes() + estimate > limit * 2 / 3) {
             consume(batch);
             batch = SimBatch();
@@ -1406,7 +1429,7 @@ class IndexedCudaFocus final : public CudaFocus {
         // Packing is bounded even on large forests. Only a small enough entire
         // source forest becomes resident; otherwise each query stages the
         // relevant original partitions, without converting their set tuples.
-        capacity_ = budget(cfg, cfg.gpu_treewalk_cap_mb);
+        capacity_ = placement_budget(cfg);
         size_t limit = capacity_ / 3;
         PackedIndexed p;
         for (size_t i = 0; i < o.partitions.size(); ++i) {
@@ -1596,7 +1619,7 @@ class CudaFocusImpl final : public CudaFocus {
         : observations_(o), n_(n), config_(c), resident_(false) {
         // Keep space for a selected backbone and focused output when deciding
         // whether the original packed observations can remain on the device.
-        capacity_ = budget(c, c.gpu_treewalk_cap_mb);
+        capacity_ = placement_budget(c);
         resident_ = resident_bytes(o) < capacity_ / 2;
         if (resident_)
             device_.upload_whole(o);

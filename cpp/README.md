@@ -104,7 +104,7 @@ matrices and NNI deliberately remain on CPU even in strict GPU mode.
 
 ### Existing preprocessing dependencies
 
-Normal `s3` now streams independent families through a bounded C++ resolver
+Normal `s2` and `s3` stream independent families through a bounded C++ resolver
 and an ASTRAL-Pro-compatible root/tag dynamic program. Resolution preserves
 the Python resolver's exact FIFO fold, labels and lengths. Root/tag candidates,
 scores, the default seed 233, and cross-family random tie choices match the
@@ -112,7 +112,7 @@ local ASTRAL-Pro3 backend. Family computation is parallel; random draws and
 output are finalized in input order. Raw-family indexes and species sets are
 released before the scoring forest is parsed. No Java sources are changed.
 
-At most `min(32, --threads)` workers are used here, with a fixed 64 MiB
+At most `min(32, --threads)` workers are used here, with a fixed 256 MiB
 **estimated family-work admission budget**, not one such budget per worker.
 The estimate deliberately overcounts species by using the number of leaves.
 An individual oversized family runs alone; the budget is not a hard limit on
@@ -123,23 +123,36 @@ the admission budget or buffered-family limit. The log reports the peak
 admitted parallel families, which can be lower than the requested workers.
 Small fixed-size batches and immediate
 disposal avoid keeping a whole extra forest or spawning many backend processes.
-This path is shared by the alternative partition-DP `s3` build.
+This path is shared by the alternative `s2` completion-scope builds and
+partition-DP `s3` build.
 
-`s1`/`s2`, tag-only/scoring utilities, and explicit non-default root/tag backend
+`s1`, tag-only/scoring utilities, and explicit non-default root/tag backend
 overrides retain the repository's Python/ASTRAL subprocess path. Keep the
 repository alongside the executable; the build records its source location.
 Set `STELAR_PRO_HOME` after relocating the repository. Backend overrides are
 `--astral-pro-executable`, `STELAR_PRO_EXECUTABLE` and `STELAR_PRO_PYTHON`.
 No JDK is needed for normal native inference.
 
-Native `s3` and its partition-DP alternative retain the original limit of
-`20 + floor(2 * sqrt(n) * log2(n))` improving rooted-NNI moves **per full guide**, stopping
-earlier if no improving move is found. Four guides mean at most four times
-that many accepted moves. This is not a limit on how many local alternatives
-are scored. The temporary reduced-NNI experiment was reverted; native streaming
+Native `s3` and its partition-DP alternative allow up to
+`20 + floor(sqrt(n) * log2(n))` improving rooted-NNI moves **per full guide**, stopping
+earlier if no improving move is found. Up to 16 CPU workers evaluate independent
+NNI locations; four guides mean at most four times that many accepted moves.
+This is not a limit on how many local alternatives are scored. Native streaming
 and parallel preprocessing are retained. The default UPGMA partition recipe
 and GPU placement objective are unchanged. The <=100-species `s2` fallback
 performs no guide NNI.
+
+The default S3 GPU placement budget has no fixed 512 MiB ceiling: it uses
+currently free VRAM, reserving 2% for CUDA/runtime overhead. An explicit
+`--gpu-treewalk-vram-cap-mb N` still sets a smaller ceiling; `0` means no fixed
+ceiling. `--gpu-vram-occupancy-factor` can lower the fraction if the GPU is shared.
+GPU similarity construction also has no fixed 512 MiB ceiling by default. It
+stages DISCO trees in batches using currently free VRAM and reserves 2% for
+CUDA/runtime overhead. `--gpu-sim-vram-cap-mb N` sets an optional smaller
+ceiling; `0` means no fixed ceiling. Similarity output is still tiled, so this
+does not allocate all free VRAM at once. A similarity CUDA memory exhaustion
+now stops the run rather than silently triggering a CPU fallback. `--gpu-strict`
+also makes other CUDA failures fatal.
 
 **Input labels denote species.** Do not feed simulated copy identifiers such
 as `61_12_0` as distinct species if the intended species is `61`. Use the same

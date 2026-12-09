@@ -10,7 +10,7 @@ CORE := $(CPP)/build/core.o $(CPP)/build/indexed.o $(CPP)/build/s4.o $(CPP)/buil
 all: gpu
 build bin:
 	mkdir -p $@
-build/main.o: main.cpp $(CPP)/src/main.cpp $(CPP)/include/stelar/core.hpp | build
+build/main.o: main.cpp $(CPP)/src/main.cpp $(CPP)/include/stelar/core.hpp $(CPP)/include/stelar/preprocessing.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 bin/stelar-pro-cpp-s2-duplication-cpu: build/main.o $(CORE) $(CPP)/build/cuda_stub.o | bin
 	$(CXX) $(CXXFLAGS) $^ -o $@

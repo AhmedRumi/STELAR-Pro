@@ -32,6 +32,7 @@ def main():
     p.add_argument("--input", type=Path, action="append", default=[])
     p.add_argument("--native", type=Path, default=ROOT / "cpp/bin/stelar-pro-cpp-cpu")
     p.add_argument("--workers", type=int, nargs="+", default=[1, 4, 8, 28, 32])
+    p.add_argument("--modes", nargs="+", choices=("s2", "s3"), default=["s2", "s3"])
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     rng = random.Random(49103)
@@ -60,21 +61,23 @@ def main():
               folder / "native.tagged"], folder / "native.log")
         assert original.read_bytes() == (folder / "native.resolved").read_bytes(), source
         assert (folder / "astral.tagged").read_bytes() == (folder / "native.tagged").read_bytes(), source
-        # --verify-parse is before guide construction/NNI, isolating preprocessing.
-        reference = folder / "parsed.reference"
-        call([args.native, "-i", folder / "astral.tagged", "-o", reference,
-              "--search-space", "s3", "--tagged-input", "--verify-parse", "--cpu"],
-             folder / "parsed.reference.log")
-        for workers in args.workers:
-            output = folder / f"parsed.{workers}"
-            call([args.native, "-i", source, "-o", output, "--search-space", "s3",
-                  "--threads", workers, "--verify-parse", "--cpu"], folder / f"parallel.{workers}.log")
-            assert reference.read_bytes() == output.read_bytes(), (source, workers)
+        # --verify-parse is before candidate construction/NNI, isolating preprocessing.
+        for mode in args.modes:
+            reference = folder / f"parsed.{mode}.reference"
+            call([args.native, "-i", folder / "astral.tagged", "-o", reference,
+                  "--search-space", mode, "--tagged-input", "--verify-parse", "--cpu"],
+                 folder / f"parsed.{mode}.reference.log")
+            for workers in args.workers:
+                output = folder / f"parsed.{mode}.{workers}"
+                call([args.native, "-i", source, "-o", output, "--search-space", mode,
+                      "--threads", workers, "--verify-parse", "--cpu"],
+                     folder / f"parallel.{mode}.{workers}.log")
+                assert reference.read_bytes() == output.read_bytes(), (source, mode, workers)
         rows.append(dict(input=str(source), status="PASS", input_sha256=digest(source),
                          tagged_sha256=digest(folder / "native.tagged"),
-                         astral_seconds=elapsed, workers=args.workers))
+                         astral_seconds=elapsed, workers=args.workers, modes=args.modes))
         (args.output / "results.json").write_text(json.dumps(rows, indent=2) + "\n")
-        print("PASS", source, "resolved/tagged bytes and", args.workers,
+        print("PASS", source, "resolved/tagged bytes and", args.modes, args.workers,
               "worker parsed trees", flush=True)
 
 

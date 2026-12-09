@@ -18,9 +18,11 @@ existing aggregate path below 64 backbone species to avoid sparse setup cost.
 The usual `--cpu`/`--gpu` selection applies; no placement-specific flag exists.
 
 The same update also inherits bounded parallel C++ preprocessing, now with up
-to 32 workers, the unchanged shared 64 MiB estimated work budget and a maximum
-of 32 buffered families. The original `20 + floor(2 * sqrt(n) * log2(n))`
-accepted rooted-NNI-move limit per full guide has been restored. These changes
+to 32 workers, the shared 256 MiB estimated work budget and a maximum
+of 32 buffered families. The accepted rooted-NNI-move limit per full guide
+is now `20+floor(sqrt(n)*log2(n))`,
+with up to 16 CPU NNI workers. GPU placement has no fixed 512 MiB cap by
+default; its budget is free VRAM less a 2% safety margin. These changes
 are shared production code, not alternative-only changes. Preprocessing retains
 the original resolver/rooting/tagging outputs and ordered random tie sequence.
 See the production README for the fixed family-work memory budget and fallback

@@ -105,6 +105,7 @@ void wide_score(Config cfg) {
     std::cout << "CUDA true >64-bit score parity passed (" << score_string(expected) << ")\n";
 }
 void similarity_and_boundaries(Config cfg) {
+    ensure(cfg.gpu_sim_cap_mb == 0, "CUDA similarity should default to available VRAM");
     Registry registry;
     for (int i = 0; i < 201; ++i)
         registry.add("t" + std::to_string(i));
@@ -121,6 +122,29 @@ void similarity_and_boundaries(Config cfg) {
            "CUDA matrix unavailable");
     ensure(actual.values == expected.values,
            "CUDA matrix differs from CPU at species-word boundaries");
+    cfg.gpu_sim_cap_mb = 1;
+    Matrix capped;
+    ensure(cuda_triplet_matrix(components, registry.size(), cfg, capped),
+           "CUDA matrix with explicit staging cap unavailable");
+    ensure(capped.values == expected.values,
+           "explicit CUDA similarity staging cap changed scores");
+    std::string oversized = "(";
+    for (int i = 0; i < 4000; ++i) {
+        if (i) oversized += ',';
+        oversized += "t0";
+    }
+    oversized += ");";
+    Tree oversized_tree = parse_newick(oversized, registry, false, false);
+    cfg.gpu_strict = false;
+    bool memory_rejected = false;
+    try {
+        (void)triplet_matrix({oversized_tree}, registry.size(), cfg, true);
+    } catch (const CudaMemoryError &) {
+        memory_rejected = true;
+    }
+    ensure(memory_rejected, "CUDA similarity memory exhaustion silently fell back to CPU");
+    cfg.gpu_strict = true;
+    cfg.gpu_sim_cap_mb = 0;
     std::vector<Tree> genes = components;
     genes.push_back(parse_newick("((t0,t63),(t0,(t64,t200)))D;", registry, false, false));
     auto observations = build_observations(genes);

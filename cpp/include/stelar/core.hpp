@@ -15,6 +15,9 @@
 #include <utility>
 #include <vector>
 namespace stelar {
+struct CudaMemoryError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 using Id = uint32_t;
 constexpr Id none = std::numeric_limits<Id>::max();
 using Bits = std::vector<uint64_t>;
@@ -82,8 +85,8 @@ struct Config {
     std::string input, output, log_file, taxa_file, gene_map, astral_executable, score_tree;
     std::string dump_clusters, dump_completed, completion_method = "similarity";
     bool keep_polytomy = false, autocomplete = false, no_gpu_batch = false;
-    int gpu_batch_size = 0, gpu_batches = 0, gpu_tile = 512, gpu_sim_cap_mb = 512,
-        gpu_treewalk_cap_mb = 512;
+    int gpu_batch_size = 0, gpu_batches = 0, gpu_tile = 512, gpu_sim_cap_mb = 0,
+        gpu_treewalk_cap_mb = 0; // No fixed similarity/placement cap; budget from free VRAM.
     double gpu_occupancy = .75, gpu_control = 0, gpu_progress = 0;
     int gpu_dp_cap = 10000000, gpu_dp_steps = 8;
     double gpu_dp_progress = 0;

@@ -1,7 +1,7 @@
 # Temporary C++ s2: guide-bounded and corrected top-down scopes
 
-These two executables are isolated overlays of native s2 (Java S4). Production
-sources and binaries are unchanged. Compile with make cpu gpu; every object,
+These two executables are isolated overlays of native s2 (Java S4). Compile
+with make cpu gpu; every object,
 including core and CUDA, is built under this directory.
 
 ~~~
@@ -63,6 +63,9 @@ Scope assignment and ordinary completion run across independent family/component
 slots. Candidate extraction is deterministic in input/component order. Completed
 graphs are destroyed immediately after a bounded batch is emitted; the code
 retains no completed forest. Scoring kernels are the unchanged native backend.
+Both executables inherit the production native preprocessing for ordinary s2:
+up to 32 family workers share one estimated 256 MiB admission budget, with
+ordered root/tag tie decisions and immediate family disposal.
 
 ## Tests
 

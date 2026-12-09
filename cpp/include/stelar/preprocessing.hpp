@@ -344,6 +344,8 @@ inline int worker_limit(int requested) {
     return std::max(1, std::min(32, requested));
 }
 
+inline constexpr size_t family_work_admission_bytes = 256ULL << 20;
+
 inline void run(const std::string &input, const std::string &output, const Config &cfg) {
     auto start = std::chrono::steady_clock::now();
     std::ifstream in(input);
@@ -356,7 +358,7 @@ inline void run(const std::string &input, const std::string &output, const Confi
     if (initstate_r(233, seed.data(), seed.size(), &state))
         throw std::runtime_error("Cannot initialize root/tag RNG");
     auto random = [&]() { int32_t value; random_r(&state, &value); return value; };
-    constexpr size_t quota = 64ULL << 20;
+    constexpr size_t quota = family_work_admission_bytes;
     const int workers = worker_limit(cfg.threads);
     std::string pending;
     size_t families = 0, peak_estimate = 0, peak_parallel_families = 0;
@@ -401,8 +403,10 @@ inline void run(const std::string &input, const std::string &output, const Confi
     malloc_trim(0);
 #endif
     double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    log(cfg, "S3 bounded preprocessing: " + std::to_string(families) + " families, up to " +
-        std::to_string(workers) + " workers; 64 MiB family-work admission budget "
+    log(cfg, "S" + std::to_string(cfg.mode) + " bounded preprocessing: " +
+        std::to_string(families) + " families, up to " +
+        std::to_string(workers) + " workers; " + std::to_string(quota >> 20) +
+        " MiB family-work admission budget "
         "(oversized families alone); peak admitted estimate " + std::to_string(peak_estimate) +
         " bytes; peak admitted parallel families " + std::to_string(peak_parallel_families));
     log(cfg, "Gene preprocessing (resolution + rooting/tagging): " + std::to_string(seconds) + " s");

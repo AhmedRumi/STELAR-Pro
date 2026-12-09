@@ -4,6 +4,7 @@
 
 int main(int argc, char **argv) {
     using namespace stelar::preprocessing;
+    static_assert(family_work_admission_bytes == (256ULL << 20));
     for (auto [requested, expected] : std::vector<std::pair<int, int>>{
              {0, 1}, {1, 1}, {8, 8}, {28, 28}, {32, 32}, {64, 32}})
         assert(worker_limit(requested) == expected);

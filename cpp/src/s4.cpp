@@ -217,6 +217,9 @@ Matrix triplet_matrix(const std::vector<Tree> &trees, size_t n, const Config &cf
             try {
                 if (cuda_triplet_matrix(trees, n, cfg, result))
                     return result;
+            } catch (const CudaMemoryError &) {
+                // An exhausted GPU is not a request to silently score on CPU.
+                throw;
             } catch (const std::exception &error) {
                 if (cfg.gpu_strict)
                     throw;

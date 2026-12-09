@@ -55,7 +55,7 @@ template <class Count> class CudaSparsePlacement final : public CudaPlacement {
     std::mutex mutex_;
   public:
     CudaSparsePlacement(std::shared_ptr<const SparsePlacementData<Count>> plan, const Config &cfg)
-        : plan_(std::move(plan)), cfg_(cfg), capacity_(budget(cfg, cfg.gpu_treewalk_cap_mb)) {
+        : plan_(std::move(plan)), cfg_(cfg), capacity_(placement_budget(cfg)) {
         static_bytes_ = multiply_size(plan_->bases.size(), sizeof(plan_->bases[0]));
         static_bytes_ = add_size(static_bytes_, multiply_size(plan_->details.size(), sizeof(plan_->details[0])));
         static_bytes_ = add_size(static_bytes_, multiply_size(
@@ -289,7 +289,7 @@ class CudaPlacementImpl final : public CudaPlacement {
             if (b.left_lo != b.left_hi && b.right_lo != b.right_hi)
                 branches_.push_back({uint32_t(id), b.left_lo, b.left_hi, b.right_lo, b.right_hi});
         }
-        capacity_ = budget(cfg, cfg.gpu_treewalk_cap_mb);
+        capacity_ = placement_budget(cfg);
         size_t rank_count = 0;
         for (Id taxon : backbone)
             rank_count = add_size(rank_count, size_t(index.offsets[taxon + 1] - index.offsets[taxon]));

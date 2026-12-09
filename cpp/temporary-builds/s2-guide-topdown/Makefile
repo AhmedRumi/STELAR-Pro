@@ -13,9 +13,9 @@ build/%.o: $(CPP)/src/%.cpp $(CPP)/include/stelar/core.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 build/scopes.o: scopes.cpp scopes.hpp $(CPP)/include/stelar/core.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
-build/main-guide.o: main.cpp scopes.hpp $(CPP)/src/main.cpp $(CPP)/include/stelar/core.hpp | build
+build/main-guide.o: main.cpp scopes.hpp $(CPP)/src/main.cpp $(CPP)/include/stelar/core.hpp $(CPP)/include/stelar/preprocessing.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DSTELAR_EXPERIMENT_GUIDE=1 -c $< -o $@
-build/main-topdown.o: main.cpp scopes.hpp $(CPP)/src/main.cpp $(CPP)/include/stelar/core.hpp | build
+build/main-topdown.o: main.cpp scopes.hpp $(CPP)/src/main.cpp $(CPP)/include/stelar/core.hpp $(CPP)/include/stelar/preprocessing.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DSTELAR_EXPERIMENT_GUIDE=0 -c $< -o $@
 build/cuda.o: $(CPP)/cuda/backend.cu $(CPP)/cuda/glibc_math_compat.hpp $(CPP)/include/stelar/core.hpp | build
 	$(NVCC) -std=c++17 -O3 -lineinfo -arch=$(CUDA_ARCH) -Xcompiler=-include,$(CPP)/cuda/glibc_math_compat.hpp $(CPPFLAGS) -c $< -o $@
