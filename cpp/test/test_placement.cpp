@@ -70,6 +70,11 @@ void check_placement(Intersection mode, bool gpu) {
         }
         tree.root = active[0];
         tree.refresh();
+        const PlacementIndexView sparse_view{index.taxa, index.parts, index.part_of_child,
+                                             index.memberships, index.offsets, index.frequency};
+        auto sparse = make_sparse_placement_plan(sparse_view, tree.leaves, placement_branches(tree));
+        auto sparse64 = sparse_placement_detail::build<uint64_t>(
+            sparse_view, tree.leaves, placement_branches(tree), size_t(256) << 20);
         std::unique_ptr<CudaPlacement> device;
         std::vector<Id> queries(selected.begin() + m, selected.end());
         std::vector<std::vector<PlacementNodeTotals>> device_scores;
@@ -90,6 +95,8 @@ void check_placement(Intersection mode, bool gpu) {
                 Id x = selected[at];
                 Focus focus = cpu_focus(observed, registry.size(), x, tree.leaves);
                 auto actual = narrow.evaluate(tree, x);
+                assert(actual == sparse->evaluate(x));
+                assert(actual == sparse64->evaluate(x));
                 assert(actual == wide.evaluate(tree, x));
                 if (gpu)
                     assert(actual == device_scores[at - m]);
@@ -132,6 +139,10 @@ void check_placement(Intersection mode, bool gpu) {
     GreedyTree tree(registry.size());
     tree.root = tree.joint(tree.leaf(0), tree.joint(tree.leaf(1), tree.leaf(2)));
     tree.refresh();
+    const PlacementIndexView empty_view{empty_index.taxa, empty_index.parts,
+        empty_index.part_of_child, empty_index.memberships, empty_index.offsets, empty_index.frequency};
+    auto empty_plan = make_sparse_placement_plan(empty_view, tree.leaves, placement_branches(tree));
+    assert(empty_plan->evaluate(3) == empty_state->evaluate(tree, 3));
     for (int repeat = 0; repeat < 5; ++repeat)
         for (const auto &scores : empty_state->evaluate(tree, 3))
             assert((scores == PlacementNodeTotals{{0, 0, 0}}));
@@ -224,6 +235,10 @@ void check_wide_placement(bool gpu) {
         const ColourIndex index(observed, m + 1);
         auto cpu = make_placement_state(index, m);
         const auto totals = cpu->evaluate(tree, m);
+        const PlacementIndexView sparse_view{index.taxa, index.parts, index.part_of_child,
+            index.memberships, index.offsets, index.frequency};
+        auto sparse = make_sparse_placement_plan(sparse_view, tree.leaves, placement_branches(tree));
+        assert(sparse->evaluate(m) == totals);
         const Score factor = Score(UINT32_MAX) * copies * (copies - 1);
         for (Id id : tree.postorder) {
             const GreedyNode &node = tree.nodes[id];
@@ -244,6 +259,50 @@ void check_wide_placement(bool gpu) {
         }
     }
 }
+
+void check_64bit_coefficients(bool gpu) {
+    // This backbone exceeds the 32-bit coefficient bound and the 16-bit
+    // incremental counter limit. Eight overlapping children also make the
+    // exact query totals exceed 64 bits without a huge input gene forest.
+    constexpr size_t m = 65536, copies = 8;
+    GreedyTree tree(m + 1);
+    std::vector<Id> active;
+    for (Id taxon = 0; taxon < m; ++taxon) active.push_back(tree.leaf(taxon));
+    while (active.size() > 1) {
+        std::vector<Id> next;
+        for (size_t i = 0; i < active.size(); i += 2)
+            next.push_back(tree.joint(active[i], active[i + 1]));
+        active.swap(next);
+    }
+    tree.root = active[0];
+    tree.refresh();
+    Observations observed(Intersection::I2);
+    Id full = observed.sets.intern(full_set(m + 1));
+    observed.child_sets.assign(copies, full);
+    observed.partitions.push_back({0, copies, UINT32_MAX});
+    ColourIndex index(observed, m + 1);
+    const PlacementIndexView view{index.taxa, index.parts, index.part_of_child,
+        index.memberships, index.offsets, index.frequency};
+    auto plan = make_sparse_placement_plan(view, tree.leaves, placement_branches(tree));
+    assert(std::dynamic_pointer_cast<const SparsePlacementData<uint64_t>>(plan));
+    auto totals = plan->evaluate(m);
+    const Score factor = Score(copies) * (copies - 1) * UINT32_MAX;
+    for (Id id : tree.postorder) {
+        const auto &node = tree.nodes[id];
+        const Score expected = node.leaf() ? 0 : factor *
+            (tree.nodes[node.left].hi - tree.nodes[node.left].lo) *
+            (tree.nodes[node.right].hi - tree.nodes[node.right].lo);
+        assert((totals[id] == PlacementNodeTotals{{expected, expected, expected}}));
+    }
+    assert(totals[tree.root][0] > UINT64_MAX);
+    if (gpu) {
+        Config cfg;
+        cfg.gpu_strict = true;
+        cfg.quiet = true;
+        auto device = make_cuda_placement(view, tree.leaves, placement_branches(tree), cfg);
+        assert(device && device->evaluate({m})[0] == totals);
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -258,5 +317,6 @@ int main(int argc, char **argv) {
     if (gpu)
         check_cuda_tiles();
     check_wide_placement(gpu);
+    check_64bit_coefficients(gpu);
     std::cout << "aggregate placement: exact node scores, edge ties, RNG and reuse pass\n";
 }

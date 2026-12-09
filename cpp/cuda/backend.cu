@@ -3,6 +3,7 @@
 // immutable indexed leaf orderings and subtree range tuples. Both count each
 // species once, regardless of the number of gene copies.
 #include "stelar/core.hpp"
+#include "stelar/sparse_placement.hpp"
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -1759,6 +1760,23 @@ std::unique_ptr<CudaPlacement> make_cuda_placement(
     if (!cuda_available())
         return nullptr;
     try {
+        // On the measured 200-taxon runs, the ~26-species backbone is so
+        // small that constructing coefficients costs more than dense CUDA
+        // aggregates. Preserve that fast path without adding another CLI flag.
+        if (backbone.size() < 64)
+            return std::make_unique<CudaPlacementImpl>(index, backbone, branches, cfg);
+        try {
+            const auto start = std::chrono::steady_clock::now();
+            auto plan = make_sparse_placement_plan(index, backbone, branches);
+            log(cfg, "CUDA sparse placement plan construction: " + std::to_string(
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()) + " s");
+            if (auto narrow = std::dynamic_pointer_cast<const SparsePlacementData<uint32_t>>(plan))
+                return std::make_unique<CudaSparsePlacement<uint32_t>>(std::move(narrow), cfg);
+            if (auto wide = std::dynamic_pointer_cast<const SparsePlacementData<uint64_t>>(plan))
+                return std::make_unique<CudaSparsePlacement<uint64_t>>(std::move(wide), cfg);
+        } catch (const std::length_error &error) {
+            log(cfg, std::string("CUDA sparse placement quota; bounded aggregate fallback: ") + error.what());
+        }
         return std::make_unique<CudaPlacementImpl>(index, backbone, branches, cfg);
     } catch (const std::exception &e) {
         if (cfg.gpu_strict)

@@ -1,4 +1,5 @@
 #include "stelar/core.hpp"
+#include "stelar/preprocessing.hpp"
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -838,24 +839,24 @@ int execute(Config cfg) {
         write_file(cfg.output, read_file(tagged.path));
         return 0;
     }
-    Registry input_registry;
-    auto input_trees = read_trees(cfg.input, input_registry);
     bool polytomy = false;
-    for (auto &t : input_trees)
-        if (!t.binary())
-            polytomy = true;
-    input_trees.clear();
-    input_trees.shrink_to_fit();
     TempFile resolved, tagged;
     std::string preprocessing = cfg.input;
-    if (!cfg.score_only && !cfg.option("--tagged-input")) {
+    std::error_code backend_error;
+    const bool bounded_s3 = cfg.mode == 3 && !cfg.score_only && !cfg.option("--tagged-input") &&
+        cfg.gene_map.empty() && fs::equivalent(cfg.astral_executable,
+            repository_root() / "ASTER-Linux/bin/astral-pro3", backend_error);
+    if (bounded_s3) {
+        stelar::preprocessing::run(cfg.input, tagged.path, cfg);
+        preprocessing = tagged.path;
+    } else if (!cfg.score_only && !cfg.option("--tagged-input")) {
         const char *py = std::getenv("STELAR_PRO_PYTHON");
         run_process({py ? py : "python3",
                      (repository_root() / "scripts/arb_resolve_polytomies.py").string(), cfg.input,
                      resolved.path});
         preprocessing = resolved.path;
     }
-    if (!cfg.option("--tagged-input")) {
+    if (!bounded_s3 && !cfg.option("--tagged-input")) {
         log(cfg, "Preprocessing: ASTRAL-Pro rooting/tagging");
         tag_input(cfg, preprocessing, tagged.path);
         preprocessing = tagged.path;

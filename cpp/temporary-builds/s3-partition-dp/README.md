@@ -12,6 +12,20 @@ triplet objective and tie RNG. Production still builds its partition trees
 with UPGMA; this existing experimental executable retains its defining local
 partition-DP recipe.
 
+The 2026-12-09 source also inherits sparse virtual-tree placement plans, exact
+CPU/CUDA accumulation and bounded fallbacks from production. CUDA keeps its
+existing aggregate path below 64 backbone species to avoid sparse setup cost.
+The usual `--cpu`/`--gpu` selection applies; no placement-specific flag exists.
+
+The same update also inherits bounded parallel C++ preprocessing, now with up
+to 32 workers, the unchanged shared 64 MiB estimated work budget and a maximum
+of 32 buffered families. The original `20 + floor(2 * sqrt(n) * log2(n))`
+accepted rooted-NNI-move limit per full guide has been restored. These changes
+are shared production code, not alternative-only changes. Preprocessing retains
+the original resolver/rooting/tagging outputs and ordered random tie sequence.
+See the production README for the fixed family-work memory budget and fallback
+behavior for custom external root/tag backends.
+
 `--intersection I1|I2` is available; **I2 is the default**. The selection is
 forwarded to backbone DPs, every partition DP, final DP, focused placements and
 optional CUDA cross-tree construction. Both standard CPU/CUDA executable paths

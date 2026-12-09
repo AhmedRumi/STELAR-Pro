@@ -310,6 +310,10 @@ void check_full_path(Intersection mode) {
 } // namespace
 
 int main() {
+    for (auto [n, expected] : std::vector<std::pair<size_t, int>>{
+             {1, 20}, {99, 151}, {100, 152}, {101, 153}, {200, 236},
+             {201, 236}, {2000, 1000}, {2001, 1001}, {1000000, 39883}})
+        assert(nni_move_limit(n) == expected);
     check_deltas_and_colours();
     check_group_matrices();
     check_completion_streaming();

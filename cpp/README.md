@@ -68,6 +68,22 @@ Without `CUDA_ARCH`, Make uses `all-major` for a portable multi-architecture
 build. `sm_89` above is the GPU tested on this machine, not a requirement for all
 users. Clean/rebuild when changing architecture or compiler flags.
 
+S3 placement now builds a sparse plan for each fixed backbone. Each original
+partition is projected to its observed backbone species; only the branching
+vertices of that induced tree receive triplet contributions. Shared partition
+counts and child corrections are cached once, then species query only their
+original memberships. Empty backbone children still retain their query role.
+CPU queries share the immutable plan across workers; CUDA batches sparse jobs
+and accumulates exact 128-bit scores. The final edge DP and its tie order are
+unchanged. Plan construction uses a 256 MiB host quota; optional constant-time
+query lookup arrays have a separate 32 MiB admission cap. Device allocations
+respect the existing treewalk VRAM cap. Oversized plans retain the exact bounded
+aggregate/incremental fallback. CUDA backbones below 64 species use the existing
+aggregate kernel because sparse setup cost dominated the measured small runs.
+No new flag is needed. These changes are inherited by partition-DP S3 too.
+The [validation and GPU comparison](validation/s3-sparse-placement-20261209/README.md)
+records exact parity checks and the measured time/RAM tradeoff.
+
 CMake 3.24 or newer is also supported:
 
 ```bash
@@ -88,12 +104,42 @@ matrices and NNI deliberately remain on CPU even in strict GPU mode.
 
 ### Existing preprocessing dependencies
 
-As in Java, normal inference calls the repository's Python polytomy/copy-label
-preprocessor and the ASTRAL-Pro3 C++ executable for rooting/tagging. Keep the
+Normal `s3` now streams independent families through a bounded C++ resolver
+and an ASTRAL-Pro-compatible root/tag dynamic program. Resolution preserves
+the Python resolver's exact FIFO fold, labels and lengths. Root/tag candidates,
+scores, the default seed 233, and cross-family random tie choices match the
+local ASTRAL-Pro3 backend. Family computation is parallel; random draws and
+output are finalized in input order. Raw-family indexes and species sets are
+released before the scoring forest is parsed. No Java sources are changed.
+
+At most `min(32, --threads)` workers are used here, with a fixed 64 MiB
+**estimated family-work admission budget**, not one such budget per worker.
+The estimate deliberately overcounts species by using the number of leaves.
+An individual oversized family runs alone; the budget is not a hard limit on
+that family's RAM or total-process RSS. Work batches retain at most 32 families
+(plus one raw-text streaming lookahead),
+unchanged from the former eight-worker maximum. More workers do not expand
+the admission budget or buffered-family limit. The log reports the peak
+admitted parallel families, which can be lower than the requested workers.
+Small fixed-size batches and immediate
+disposal avoid keeping a whole extra forest or spawning many backend processes.
+This path is shared by the alternative partition-DP `s3` build.
+
+`s1`/`s2`, tag-only/scoring utilities, and explicit non-default root/tag backend
+overrides retain the repository's Python/ASTRAL subprocess path. Keep the
 repository alongside the executable; the build records its source location.
 Set `STELAR_PRO_HOME` after relocating the repository. Backend overrides are
 `--astral-pro-executable`, `STELAR_PRO_EXECUTABLE` and `STELAR_PRO_PYTHON`.
 No JDK is needed for normal native inference.
+
+Native `s3` and its partition-DP alternative retain the original limit of
+`20 + floor(2 * sqrt(n) * log2(n))` improving rooted-NNI moves **per full guide**, stopping
+earlier if no improving move is found. Four guides mean at most four times
+that many accepted moves. This is not a limit on how many local alternatives
+are scored. The temporary reduced-NNI experiment was reverted; native streaming
+and parallel preprocessing are retained. The default UPGMA partition recipe
+and GPU placement objective are unchanged. The <=100-species `s2` fallback
+performs no guide NNI.
 
 **Input labels denote species.** Do not feed simulated copy identifiers such
 as `61_12_0` as distinct species if the intended species is `61`. Use the same

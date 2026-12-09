@@ -2,6 +2,136 @@
 // anonymous namespace so the normal CUDA ownership/error helpers are shared.
 // The source is the same distinct-species child CSR used by the colour scorer.
 // Only selected backbone ranks are resident; no species-pair slice is built.
+
+// Independent limb additions implement addition modulo 2^128. A carry is
+// applied once for each low-limb wrap; no consumer reads either limb before
+// the kernel completes. This also permits exact subtractive child corrections
+// in any scheduling order, with no floating-point or overflowing 64-bit score.
+__device__ __forceinline__ void sparse_placement_add(U128 *out, U128 value) {
+    if (!value.lo && !value.hi) return;
+    U64 old = atomicAdd(&out->lo, value.lo);
+    atomicAdd(&out->hi, value.hi + (old > ~value.lo));
+}
+template <class Count> __global__ void sparse_placement_kernel(
+    const SparsePlacementBaseRow<Count> *bases, const uint64_t *part_offsets,
+    const SparsePlacementChildRow<Count> *details, const uint64_t *child_offsets,
+    const SparsePlacementJob *jobs, size_t count, size_t outputs, U128 *result) {
+    constexpr unsigned lanes = 8;
+    size_t job_id = size_t(blockIdx.x) * (blockDim.x / lanes) + threadIdx.x / lanes;
+    if (job_id >= count) return;
+    const unsigned lane = threadIdx.x % lanes;
+    const SparsePlacementJob job = jobs[job_id];
+    U128 *out = result + size_t(job.query) * outputs * 3;
+    for (uint64_t at = part_offsets[job.part] + lane;
+         at < part_offsets[job.part + 1]; at += lanes) {
+        auto row = bases[at];
+        sparse_placement_add(out + size_t(row.node) * 3, product128(row.across, job.frequency));
+    }
+    if (job.child != none)
+        for (uint64_t at = child_offsets[job.child] + lane;
+             at < child_offsets[job.child + 1]; at += lanes) {
+            auto row = details[at];
+            U128 remove = product128(row.remove, job.frequency);
+            if (remove.lo || remove.hi) {
+                U128 negative{~remove.lo + 1, ~remove.hi + (remove.lo == 0)};
+                sparse_placement_add(out + size_t(row.node) * 3, negative);
+            }
+            sparse_placement_add(out + size_t(row.node) * 3 + 1, product128(row.left, job.frequency));
+            sparse_placement_add(out + size_t(row.node) * 3 + 2, product128(row.right, job.frequency));
+        }
+}
+
+template <class Count> class CudaSparsePlacement final : public CudaPlacement {
+    std::shared_ptr<const SparsePlacementData<Count>> plan_;
+    Config cfg_;
+    size_t capacity_, static_bytes_;
+    DeviceArray<SparsePlacementBaseRow<Count>> bases_;
+    DeviceArray<SparsePlacementChildRow<Count>> details_;
+    DeviceArray<uint64_t> parts_, children_;
+    DeviceArray<SparsePlacementJob> jobs_;
+    DeviceArray<U128> output_;
+    std::vector<SparsePlacementJob> host_jobs_;
+    std::vector<U128> host_output_;
+    std::mutex mutex_;
+  public:
+    CudaSparsePlacement(std::shared_ptr<const SparsePlacementData<Count>> plan, const Config &cfg)
+        : plan_(std::move(plan)), cfg_(cfg), capacity_(budget(cfg, cfg.gpu_treewalk_cap_mb)) {
+        static_bytes_ = multiply_size(plan_->bases.size(), sizeof(plan_->bases[0]));
+        static_bytes_ = add_size(static_bytes_, multiply_size(plan_->details.size(), sizeof(plan_->details[0])));
+        static_bytes_ = add_size(static_bytes_, multiply_size(
+            plan_->part_offsets.size() + plan_->child_offsets.size(), sizeof(uint64_t)));
+        const size_t one_output = multiply_size(plan_->output_nodes, 3 * sizeof(U128));
+        if (add_size(static_bytes_, add_size(one_output, sizeof(SparsePlacementJob))) > capacity_)
+            throw std::length_error("sparse placement device plan exceeds CUDA cap");
+        bases_.upload(plan_->bases);
+        details_.upload(plan_->details);
+        parts_.upload(plan_->part_offsets);
+        children_.upload(plan_->child_offsets);
+        log(cfg_, "CUDA sparse virtual-tree placement: " + std::to_string(plan_->part_ids.size()) +
+            " relevant partitions, " + std::to_string(plan_->virtual_forks) + " virtual forks, " +
+            std::to_string(plan_->bases.size()) + " shared rows, " +
+            std::to_string(plan_->details.size()) + " child rows, " +
+            std::to_string(static_bytes_) + " device bytes; " +
+            std::to_string(8 * sizeof(Count)) + "-bit coefficients, exact 128-bit scores");
+    }
+    std::vector<std::vector<PlacementNodeTotals>> evaluate(const std::vector<Id> &queries) override {
+        std::lock_guard<std::mutex> guard(mutex_);
+        std::vector<std::vector<PlacementNodeTotals>> result;
+        result.reserve(queries.size());
+        for (size_t q = 0; q < queries.size(); ++q) {
+            // Validate before launching any work, including empty evidence.
+            if (queries[q] >= plan_->index.taxa || std::binary_search(
+                    plan_->selected.begin(), plan_->selected.end(), queries[q]))
+                throw std::invalid_argument("invalid sparse placement species");
+            result.emplace_back(plan_->output_nodes);
+        }
+        const size_t one_output = multiply_size(plan_->output_nodes, 3 * sizeof(U128));
+        if (queries.empty() || !one_output || plan_->part_ids.empty()) return result;
+        const size_t remaining = capacity_ - static_bytes_;
+        const size_t tile = std::min({queries.size(), size_t(512),
+            std::max(size_t(1), (remaining / 2) / one_output)});
+        const size_t output_bytes = multiply_size(tile, one_output);
+        const size_t jobs = std::min(size_t(1) << 20,
+            (remaining - output_bytes) / sizeof(SparsePlacementJob));
+        if (!jobs) throw std::length_error("sparse CUDA placement cannot fit a job");
+        // Release old capacities when a differently sized batch changes quotas.
+        if (output_.bytes() != output_bytes) output_.release();
+        if (jobs_.bytes() > jobs * sizeof(SparsePlacementJob)) jobs_.release();
+        output_.reserve(output_bytes / sizeof(U128));
+        jobs_.reserve(jobs);
+        host_jobs_.reserve(jobs);
+        host_output_.resize(output_bytes / sizeof(U128));
+        for (size_t begin = 0; begin < queries.size(); begin += tile) {
+            const size_t count = std::min(tile, queries.size() - begin);
+            output_.clear(count * one_output / sizeof(U128));
+            host_jobs_.clear();
+            auto flush = [&] {
+                if (host_jobs_.empty()) return;
+                jobs_.upload(host_jobs_);
+                sparse_placement_kernel<<<unsigned((host_jobs_.size() + 31) / 32), block_size>>>(
+                    bases_.data(), parts_.data(), details_.data(), children_.data(), jobs_.data(),
+                    host_jobs_.size(), plan_->output_nodes, output_.data());
+                check(cudaGetLastError(), "launch sparse virtual-tree placement");
+                host_jobs_.clear();
+            };
+            for (Id q = 0; q < count; ++q)
+                plan_->jobs(queries[begin + q], q, [&](const SparsePlacementJob &job) {
+                    host_jobs_.push_back(job);
+                    if (host_jobs_.size() == jobs) flush();
+                });
+            flush();
+            output_.download(host_output_.data(), count * one_output / sizeof(U128));
+            for (size_t q = 0; q < count; ++q)
+                for (size_t node = 0; node < plan_->output_nodes; ++node)
+                    for (size_t k = 0; k < 3; ++k) {
+                        const auto value = host_output_[3 * (q * plan_->output_nodes + node) + k];
+                        result[begin + q][node][k] = (Score(value.hi) << 64) | value.lo;
+                    }
+        }
+        return result;
+    }
+};
+
 struct PlacementRankBranch {
     uint32_t output, left_lo, left_hi, right_lo, right_hi;
 };

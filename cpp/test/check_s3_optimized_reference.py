@@ -46,6 +46,7 @@ def main():
     p.add_argument("--reference", type=Path, required=True)
     p.add_argument("--native", type=Path, required=True)
     p.add_argument("--gpu", type=Path)
+    p.add_argument("--workers", type=int, nargs="+", default=[1, 4])
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -67,9 +68,10 @@ def main():
             folder = args.output / f"{name}-{intersection}"
             expected, _ = run(args.reference.resolve(), folder / "reference", source,
                               mode, 1, intersection, False, flags, tagged)
-            engines = [("cpu-1", args.native, 1, False), ("cpu-4", args.native, 4, False)]
+            engines = [(f"cpu-{workers}", args.native, workers, False) for workers in args.workers]
             if args.gpu:
-                engines.append(("gpu-4", args.gpu, 4, True))
+                workers = max(args.workers)
+                engines.append((f"gpu-{workers}", args.gpu, workers, True))
             for engine, binary, threads, gpu in engines:
                 row = {"case": name, "intersection": intersection, "engine": engine}
                 try:

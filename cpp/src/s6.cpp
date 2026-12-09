@@ -1,4 +1,5 @@
 #include "stelar/core.hpp"
+#include "stelar/sparse_placement.hpp"
 
 #include <array>
 #include <climits>
@@ -580,10 +581,15 @@ int nni_choice(const GreedyTree &tree, Id parent, ColourStateBase &scorer) {
     return 0;
 }
 
+int nni_move_limit(size_t taxa) {
+    // Restore the original pre-preprocessing-change search budget exactly.
+    const double n = double(taxa);
+    return 20 + static_cast<int>(2 * std::sqrt(n) * std::log(n) / std::log(2.0));
+}
+
 void refine_nni(GreedyTree &tree, const ColourIndex &index, const Config &cfg) {
     const size_t n = index.taxa;
-    const int limit =
-        20 + static_cast<int>(2 * std::sqrt(double(n)) * std::log(double(n)) / std::log(2.0));
+    const int limit = nni_move_limit(n);
     const int workers = n >= 100 ? std::max(1, std::min(3, cfg.threads)) : 1;
     std::vector<std::unique_ptr<ColourStateBase>> scorers;
     for (int i = 0; i < workers; ++i) {
@@ -684,7 +690,8 @@ void refine_nni(GreedyTree &tree, const ColourIndex &index, const Config &cfg) {
         ++applied;
     }
     tree.refresh();
-    log(cfg, "S3 triplet NNI: " + std::to_string(applied) + " improving moves");
+    log(cfg, "S3 triplet NNI: " + std::to_string(applied) + " improving moves (limit " +
+        std::to_string(limit) + " per guide)");
 }
 
 struct GroupPair {
@@ -1101,6 +1108,18 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
                                  error.what());
                 }
             }
+            std::shared_ptr<const SparsePlacementPlan> sparse;
+            if (!gpu) {
+                try {
+                    sparse = make_sparse_placement_plan(view, tree.leaves, placement_branches(tree));
+                    log(cfg, "S3 sparse placement plan: " + std::to_string(sparse->part_ids.size()) +
+                        " relevant partitions, " + std::to_string(sparse->virtual_forks) +
+                        " virtual forks, " + std::to_string(sparse->detail_count()) +
+                        " child rows, " + std::to_string(sparse->bytes()) + " host bytes");
+                } catch (const std::length_error &error) {
+                    log(cfg, std::string("S3 sparse plan quota; incremental fallback: ") + error.what());
+                }
+            }
             // Independent queries share immutable memberships. Bound mutable
             // colour states by RAM and returned node totals by a separate quota.
             constexpr size_t state_budget = size_t(256) << 20;
@@ -1109,15 +1128,17 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
             const size_t workers = std::min<size_t>(std::max(1, cfg.threads),
                 std::min(std::max<size_t>(1, n - m), std::max<size_t>(1, state_budget / per_state)));
             std::vector<std::unique_ptr<PlacementStateBase>> scorers;
-            if (!gpu)
+            if (!gpu && !sparse)
                 for (size_t i = 0; i < workers; ++i)
                     scorers.push_back(make_placement_state(colour, m));
             const size_t per_result = std::max<size_t>(1, tree.nodes.size() *
                                                            sizeof(PlacementNodeTotals));
             const size_t batch_size = std::max<size_t>(1, std::min<size_t>(
-                gpu ? 512 : workers * 8, result_budget / per_result));
+                gpu ? 512 : sparse ? size_t(std::max(1, cfg.threads)) * 8 : workers * 8,
+                result_budget / per_result));
             log(cfg, "S3 placement scorer: " + std::string(gpu ? "CUDA node aggregates" :
-                "CPU incremental colour DP") + "; " + std::to_string(gpu ? 0 : workers) +
+                sparse ? "CPU sparse virtual-tree DP" : "CPU incremental colour DP") +
+                "; " + std::to_string(gpu || sparse ? 0 : workers) +
                 " CPU states; query batch " + std::to_string(batch_size));
             for (size_t at = m; at < n; at += batch_size) {
                 const size_t count = std::min(batch_size, n - at);
@@ -1129,6 +1150,10 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
                         throw std::runtime_error("S3 CUDA placement returned an invalid batch");
                     parallel_for(count, cfg.threads, [&](size_t i) {
                         best_edges[i] = placement_edges(tree, totals[i]);
+                    });
+                } else if (sparse) {
+                    parallel_for(count, cfg.threads, [&](size_t i) {
+                        best_edges[i] = placement_edges(tree, sparse->evaluate(queries[i]));
                     });
                 } else {
                     parallel_for(workers, static_cast<int>(workers), [&](size_t worker) {
