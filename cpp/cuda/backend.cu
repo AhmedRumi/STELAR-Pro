@@ -657,6 +657,265 @@ __global__ void indexed_weight_kernel(IndexedView candidate, const Id *sides, si
     if (!threadIdx.x)
         output[split] = sums[0];
 }
+// Compact I2 path: scalar ranges and direct taxon-indexed
+// occurrence vectors. A singleton is stored inline, so the common single-copy
+// lookup is precisely inverse[tree][taxon] followed by a range comparison.
+struct CompactBip {
+    Id left_tree, left_lo, left_hi, right_tree, right_lo, right_hi;
+};
+struct CompactPart {
+    CompactBip bip;
+    uint32_t frequency;
+};
+struct CompactTree {
+    uint64_t leaves, previous, inverse;
+    uint32_t single_copy;
+};
+struct InverseVector {
+    Id first, begin, end;
+};
+struct CompactView {
+    const CompactTree *trees;
+    const Id *leaves, *previous, *positions;
+    const InverseVector *inverse;
+};
+struct PackedCompact {
+    size_t taxa;
+    std::vector<CompactTree> trees;
+    std::vector<Id> leaves, previous, positions;
+    std::vector<InverseVector> inverse;
+    std::vector<CompactBip> candidates;
+    std::vector<CompactPart> parts;
+    std::unordered_map<const IndexedTree *, Id> tree_ids;
+    explicit PackedCompact(size_t n) : taxa(n) {}
+    Id append_tree(const std::shared_ptr<const IndexedTree> &owner) {
+        const IndexedTree *key = owner.get();
+        auto found = tree_ids.find(key);
+        if (found != tree_ids.end())
+            return found->second;
+        const IndexedTree &t = *owner;
+        Id id = static_cast<Id>(trees.size());
+        tree_ids.emplace(key, id);
+        trees.push_back({leaves.size(), previous.size(), inverse.size(),
+                         uint32_t(t.leaves.size() == t.taxa.size())});
+        leaves.insert(leaves.end(), t.leaves.begin(), t.leaves.end());
+        previous.insert(previous.end(), t.previous.begin(), t.previous.end());
+        const size_t position_base = positions.size();
+        positions.insert(positions.end(), t.positions.begin(), t.positions.end());
+        inverse.resize(inverse.size() + taxa, InverseVector{none, 0, 0});
+        const size_t inverse_base = trees.back().inverse;
+        for (size_t row = 0; row < t.taxa.size(); ++row) {
+            Id taxon = t.taxa[row];
+            if (taxon >= taxa)
+                throw std::out_of_range("compact I2 taxon exceeds species universe");
+            uint32_t begin = t.offsets[row], end = t.offsets[row + 1];
+            inverse[inverse_base + taxon] = {t.positions[begin],
+                static_cast<Id>(position_base + begin), static_cast<Id>(position_base + end)};
+        }
+        return id;
+    }
+    CompactBip bip(const SetPool &pool, Id left, Id right) {
+        const IndexedRange &a = pool.range_records[left], &b = pool.range_records[right];
+        Id left_tree = append_tree(pool.indexed_trees[a.tree]);
+        Id right_tree = append_tree(pool.indexed_trees[b.tree]);
+        return {left_tree, a.lo, a.hi, right_tree, b.lo, b.hi};
+    }
+    size_t bytes() const {
+        return trees.size() * sizeof(CompactTree) +
+               (leaves.size() + previous.size() + positions.size()) * sizeof(Id) +
+               inverse.size() * sizeof(InverseVector) +
+               candidates.size() * sizeof(CompactBip) + parts.size() * sizeof(CompactPart);
+    }
+};
+bool compact_i2_eligible(const CandidateSpace &space, const Observations &obs,
+                         const std::vector<Id> &ids) {
+    auto scalar_pair = [](const SetPool &pool, Id left, Id right) {
+        const auto &a = pool.range_records[left], &b = pool.range_records[right];
+        return !a.range_count && !b.range_count && !a.complement && !b.complement;
+    };
+    for (Id id : ids) {
+        const auto &s = space.splits[id];
+        if (!scalar_pair(space.sets, s.left, s.right))
+            return false;
+    }
+    for (const auto &p : obs.partitions)
+        if (p.children != 2 ||
+            !scalar_pair(obs.sets, obs.child_sets[p.offset], obs.child_sets[p.offset + 1]))
+            return false;
+    return true;
+}
+struct DeviceCompact {
+    DeviceArray<CompactTree> trees;
+    DeviceArray<Id> leaves, previous, positions;
+    DeviceArray<InverseVector> inverse;
+    DeviceArray<CompactBip> candidates;
+    DeviceArray<CompactPart> parts;
+    void upload(const PackedCompact &p) {
+        trees.upload(p.trees);
+        leaves.upload(p.leaves);
+        previous.upload(p.previous);
+        positions.upload(p.positions);
+        inverse.upload(p.inverse);
+        candidates.upload(p.candidates);
+        parts.upload(p.parts);
+    }
+    CompactView view() const {
+        return {trees.data(), leaves.data(), previous.data(), positions.data(), inverse.data()};
+    }
+};
+__device__ __forceinline__ Id compact_first(const CompactView &v, CompactTree tree,
+                                             Id taxon, Id lo, Id hi) {
+    InverseVector row = v.inverse[tree.inverse + taxon];
+    if (row.first == none)
+        return none;
+    if (row.end - row.begin == 1)
+        return row.first >= lo && row.first < hi ? row.first : none;
+    uint32_t found = index_lower_bound(v.positions, row.begin, row.end, lo);
+    return found < row.end && v.positions[found] < hi ? v.positions[found] : none;
+}
+__device__ __forceinline__ uint32_t compact_intersection(const CompactView &v,
+    Id tree_a, Id lo_a, Id hi_a, Id tree_b, Id lo_b, Id hi_b) {
+    if (hi_a - lo_a > hi_b - lo_b) {
+        Id tree = tree_a, lo = lo_a, hi = hi_a;
+        tree_a = tree_b; lo_a = lo_b; hi_a = hi_b;
+        tree_b = tree; lo_b = lo; hi_b = hi;
+    }
+    CompactTree a = v.trees[tree_a], b = v.trees[tree_b];
+    uint32_t count = 0;
+    for (uint32_t pos = lo_a; pos < hi_a; ++pos) {
+        if (!a.single_copy) {
+            Id previous = v.previous[a.previous + pos];
+            if (previous != none && previous >= lo_a)
+                continue;
+        }
+        Id taxon = v.leaves[a.leaves + pos];
+        count += compact_first(v, b, taxon, lo_b, hi_b) != none;
+    }
+    return count;
+}
+template <bool Wide>
+__device__ __forceinline__ typename Arithmetic<Wide>::Acc compact_part_value(
+    const CompactView &view, CompactBip c, CompactPart part) {
+    using Op = Arithmetic<Wide>;
+    CompactBip p = part.bip;
+    U64 a0 = compact_intersection(view, c.left_tree, c.left_lo, c.left_hi,
+                                  p.left_tree, p.left_lo, p.left_hi);
+    U64 b1 = compact_intersection(view, c.right_tree, c.right_lo, c.right_hi,
+                                  p.right_tree, p.right_lo, p.right_hi);
+    U64 a1 = compact_intersection(view, c.left_tree, c.left_lo, c.left_hi,
+                                  p.right_tree, p.right_lo, p.right_hi);
+    U64 b0 = compact_intersection(view, c.right_tree, c.right_lo, c.right_hi,
+                                  p.left_tree, p.left_lo, p.left_hi);
+    auto value = Op::zero();
+    if (a0 && b1)
+        value = Op::add(value, Op::triple(a0, b1, a0 + b1 - 2));
+    if (a1 && b0)
+        value = Op::add(value, Op::triple(a1, b0, a1 + b0 - 2));
+    return Op::scale(value, part.frequency);
+}
+template <bool Wide>
+__global__ void compact_weight_kernel(CompactView view, const CompactBip *candidates,
+                                      size_t candidate_count, const CompactPart *parts,
+                                      size_t part_count, typename Arithmetic<Wide>::Acc *output) {
+    using Op = Arithmetic<Wide>;
+    size_t candidate_id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (candidate_id >= candidate_count)
+        return;
+    CompactBip c = candidates[candidate_id];
+    auto sum = Op::zero();
+    for (size_t i = 0; i < part_count; ++i)
+        sum = Op::add(sum, compact_part_value<Wide>(view, c, parts[i]));
+    output[candidate_id] = sum;
+}
+// With few candidate splits, distribute the observation partitions across a
+// block. The same compact inverse-vector lookup is used by both work layouts.
+template <bool Wide>
+__global__ void compact_weight_block_kernel(CompactView view, const CompactBip *candidates,
+    size_t candidate_count, const CompactPart *parts, size_t part_count,
+    typename Arithmetic<Wide>::Acc *output) {
+    using Op = Arithmetic<Wide>;
+    using Acc = typename Op::Acc;
+    __shared__ Acc sums[block_size];
+    size_t candidate_id = blockIdx.x;
+    if (candidate_id >= candidate_count)
+        return;
+    CompactBip c = candidates[candidate_id];
+    Acc sum = Op::zero();
+    for (size_t i = threadIdx.x; i < part_count; i += blockDim.x)
+        sum = Op::add(sum, compact_part_value<Wide>(view, c, parts[i]));
+    sums[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned stride = blockDim.x / 2; stride; stride >>= 1) {
+        if (threadIdx.x < stride)
+            sums[threadIdx.x] = Op::add(sums[threadIdx.x], sums[threadIdx.x + stride]);
+        __syncthreads();
+    }
+    if (!threadIdx.x)
+        output[candidate_id] = sums[0];
+}
+std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
+    const Observations &obs, const std::vector<Id> &ids, const Config &cfg) {
+    PackedCompact packed(space.taxa);
+    packed.candidates.reserve(ids.size());
+    packed.parts.reserve(obs.partitions.size());
+    for (Id id : ids) {
+        const auto &s = space.splits[id];
+        packed.candidates.push_back(packed.bip(space.sets, s.left, s.right));
+    }
+    for (const auto &p : obs.partitions)
+        packed.parts.push_back({packed.bip(obs.sets, obs.child_sets[p.offset],
+                                          obs.child_sets[p.offset + 1]), p.frequency});
+    if (packed.bytes() > budget(cfg) / 2)
+        throw CudaMemoryError("compact I2 forest exceeds CUDA budget");
+    DeviceCompact device;
+    device.upload(packed);
+    const bool wide = maximum_two_score(obs, space.taxa) > Score(LLONG_MAX) ||
+                      cfg.score_type == "int128" || cfg.score_type == "i128" ||
+                      cfg.score_type == "exact";
+    std::vector<Score> result(ids.size());
+    const bool by_block = ids.size() < 8192;
+    const unsigned blocks = static_cast<unsigned>(by_block ? ids.size() :
+        (ids.size() + block_size - 1) / block_size);
+    log(cfg, std::string("CUDA compact I2: direct taxon-indexed occurrence vectors, ") +
+        (by_block ? "one block per split" : "one thread per split"));
+    if (wide) {
+        DeviceArray<U128> scores(ids.size());
+        if (by_block)
+            compact_weight_block_kernel<true><<<blocks, block_size>>>(device.view(),
+                device.candidates.data(), ids.size(), device.parts.data(), packed.parts.size(),
+                scores.data());
+        else
+            compact_weight_kernel<true><<<blocks, block_size>>>(device.view(),
+                device.candidates.data(), ids.size(), device.parts.data(), packed.parts.size(),
+                scores.data());
+        check(cudaGetLastError(), "launch compact I2 exact 128-bit weights");
+        std::vector<U128> host(ids.size());
+        scores.download(host.data(), host.size());
+        for (size_t i = 0; i < ids.size(); ++i)
+            result[i] = (Score(host[i].hi) << 64) | host[i].lo;
+    } else {
+        DeviceArray<U64> scores(ids.size());
+        if (by_block)
+            compact_weight_block_kernel<false><<<blocks, block_size>>>(device.view(),
+                device.candidates.data(), ids.size(), device.parts.data(), packed.parts.size(),
+                scores.data());
+        else
+            compact_weight_kernel<false><<<blocks, block_size>>>(device.view(),
+                device.candidates.data(), ids.size(), device.parts.data(), packed.parts.size(),
+                scores.data());
+        check(cudaGetLastError(), "launch compact I2 exact 64-bit weights");
+        std::vector<U64> host(ids.size());
+        scores.download(host.data(), host.size());
+        for (size_t i = 0; i < ids.size(); ++i)
+            result[i] = host[i];
+    }
+    for (auto &score : result) {
+        if (score & 1)
+            throw std::runtime_error("nonintegral doubled compact I2 CUDA triplet weight");
+        score >>= 1;
+    }
+    return result;
+}
 std::vector<Score> indexed_cuda_weights(const CandidateSpace &space, const Observations &obs,
                                        const std::vector<Id> &ids, const Config &cfg) {
     std::vector<Score> result(ids.size());
@@ -664,6 +923,13 @@ std::vector<Score> indexed_cuda_weights(const CandidateSpace &space, const Obser
         return result;
     if (!space.sets.indexed() || !obs.sets.indexed())
         throw std::invalid_argument("I2 CUDA weights require indexed candidates and observations");
+    if (compact_i2_eligible(space, obs, ids)) {
+        try {
+            return compact_i2_cuda_weights(space, obs, ids, cfg);
+        } catch (const CudaMemoryError &e) {
+            log(cfg, std::string("CUDA compact I2 exceeds memory budget; using exact indexed CUDA path: ") + e.what());
+        }
+    }
     Score bound = maximum_two_score(obs, space.taxa);
     bool wide = bound > Score(LLONG_MAX) || cfg.score_type == "int128" ||
                 cfg.score_type == "i128" || cfg.score_type == "exact";

@@ -24,6 +24,18 @@ the original native interned-bitset/popcount backend. The selector also applies
 to fixed-tree scoring, s3 backbone DPs and focused placement support. The selected
 strategy is written to the log and output `.stats.json`; Java is unchanged.
 
+Binary, scalar-range I2 CUDA weight calls in all three modes share a compact
+direct `tree × species` occurrence-row representation. Intersections scan the
+smaller interval; single occurrences are checked inline, while multicopy rows
+use a lower-bound search in their occurrence vector. Large calls use one GPU
+thread per candidate. Calls below 8192 candidates, including S3's final DP,
+instead use one GPU block per candidate with parallel observation scans. Candidate
+hashing, rooted partitions and the triplet objective are unchanged.
+Multifurcating partitions, composite/complement ranges, or compact data that
+exceed the CUDA memory budget retain the existing exact CUDA kernel; CPU and
+I1 paths are unchanged. The four temporary alternatives below link this same
+backend after rebuilding.
+
 The four current temporary alternatives also accept `--intersection I1|I2`,
 with **I2 as their default**, in both CPU and CUDA executables:
 
