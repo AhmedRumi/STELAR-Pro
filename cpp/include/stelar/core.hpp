@@ -241,6 +241,146 @@ Matrix triplet_matrix(const std::vector<Tree> &, size_t, const Config &, bool al
 std::vector<Id> sorted_rows(const Matrix &, const Config &);
 void complete_tree(Tree &, const std::vector<Id> &, size_t, bool);
 Tree upgma(Matrix, const Config &);
+// S2's similarity matrix holds only the packed upper triangle of doubles; no
+// second table of denominators, rank rows or per-tree index lives beside it.
+// Its cells are 0.0 until written: a large table is taken from the system as
+// untouched zero pages (huge pages where the system allows, since UPGMA and
+// the completion read columns), so no pass writes the zeros and a page becomes
+// resident in the thread that first writes it. The size is fixed.
+class ZeroedDoubles {
+  public:
+    ZeroedDoubles() = default;
+    explicit ZeroedDoubles(size_t count);
+    ZeroedDoubles(const ZeroedDoubles &);
+    ZeroedDoubles(ZeroedDoubles &&other) noexcept { swap(other); }
+    ZeroedDoubles &operator=(ZeroedDoubles other) noexcept {
+        swap(other);
+        return *this;
+    }
+    ~ZeroedDoubles();
+    void swap(ZeroedDoubles &other) noexcept {
+        std::swap(cells_, other.cells_);
+        std::swap(count_, other.count_);
+        std::swap(mapped_, other.mapped_);
+    }
+    size_t size() const { return count_; }
+    bool empty() const { return !count_; }
+    double *data() { return cells_; }
+    const double *data() const { return cells_; }
+    double &operator[](size_t i) { return cells_[i]; }
+    const double &operator[](size_t i) const { return cells_[i]; }
+    double *begin() { return cells_; }
+    double *end() { return cells_ + count_; }
+    const double *begin() const { return cells_; }
+    const double *end() const { return cells_ + count_; }
+    // Makes the pages of a large table resident from `threads` threads, first
+    // page first, without changing a cell; another thread may write cells
+    // meanwhile. Returns false where the system cannot (the writer then takes
+    // the faults) and for a small table.
+    bool populate(int threads);
+
+  private:
+    double *cells_ = nullptr;
+    size_t count_ = 0, mapped_ = 0; // mapped_: bytes of the mapping, 0 for a small table
+};
+struct SimilarityMatrix {
+    size_t n = 0;
+    ZeroedDoubles values; // same packed upper triangle as Matrix
+    explicit SimilarityMatrix(size_t s = 0);
+    double get(size_t, size_t) const;
+};
+// The trees of the triplet similarity as flat arrays, largest tree first: the
+// species of every leaf in leaf order and, for the gap between the leaves at
+// positions p and p + 1, the leaf count of their LCA (the LCA of two leaves is
+// the largest gap value between them). 8 bytes per leaf, plus 8 bytes per
+// leaf for the occurrences of every species (by tree, largest first).
+struct SimOccurrence {
+    uint32_t tree, leaf; // index into offsets, leaf position inside the tree
+};
+struct SimForest {
+    size_t taxa = 0;
+    std::vector<uint64_t> offsets;          // leaf offset of tree t; size trees + 1
+    std::vector<Id> species;                // species of each leaf position
+    std::vector<uint32_t> gaps;             // last slot of a tree unused
+    std::vector<uint64_t> rows;             // occurrences of species a: [rows[a], rows[a + 1])
+    std::vector<SimOccurrence> occurrences;
+    // Skip tables of the scans: for every full block of `block` leaf
+    // positions of a tree, the largest species and the largest gap value in
+    // it. A scan from a leaf of species a adds only to larger species, so it
+    // steps over a block whose species are all <= a.
+    static constexpr uint32_t block = 32;
+    std::vector<uint64_t> block_offsets; // first block of tree t; size trees + 1
+    std::vector<Id> block_species;
+    std::vector<uint32_t> block_gaps;
+    uint64_t bound = 0; // no denominator (hence no numerator) exceeds this
+    uint64_t pairs = 0; // leaf pairs over all trees
+    // Sums are exact in doubles below 2^53; beyond that (not reachable with
+    // trees held in memory) the reference accumulation decides the rounding.
+    bool exact() const { return bound < (uint64_t(1) << 53); }
+    // One 64-bit cell per species pair holds both sums when they fit 32 bits.
+    bool packed() const { return bound <= UINT32_MAX; }
+    size_t trees() const { return offsets.empty() ? 0 : offsets.size() - 1; }
+    size_t bytes() const {
+        return offsets.capacity() * 8 + species.capacity() * 4 + gaps.capacity() * 4 +
+               rows.capacity() * 8 + occurrences.capacity() * sizeof(SimOccurrence) +
+               block_offsets.capacity() * 8 + block_species.capacity() * 4 +
+               block_gaps.capacity() * 4;
+    }
+};
+SimForest build_sim_forest(const std::vector<Tree> &, size_t, int threads = 1);
+// S2's triplet similarity: the doubles of triplet_matrix, computed from a
+// SimForest on CUDA when allowed, else by CPU row blocks.
+SimilarityMatrix similarity_matrix(const std::vector<Tree> &, size_t, const Config &,
+                                   bool allow_gpu = true);
+// The specification, accumulated pair by pair (also the path for sums beyond
+// 2^53, which accumulates the numerators in doubles as triplet_matrix does).
+SimilarityMatrix similarity_matrix_reference(const std::vector<Tree> &, size_t, const Config &);
+// CPU: every worker owns a few rows of the upper triangle at a time.
+SimilarityMatrix sim_forest_matrix(const SimForest &, const Config &);
+// How the last similarity matrix of this thread was computed (for the log).
+struct SimStats {
+    bool cuda = false, packed = true;
+    uint64_t trees = 0, leaves = 0, pairs = 0, tiles = 0, tile_rows = 0, batches = 0,
+             launches = 0, device_bytes = 0, host_bytes = 0;
+    uint64_t parts = 0; // CUDA: most segments a tree was cut into for one launch
+    double build_seconds = 0, kernel_seconds = 0, transfer_seconds = 0, prepare_seconds = 0,
+           populate_seconds = 0, finish_seconds = 0, seconds = 0;
+    bool populated = false;
+    uint64_t huge_bytes = 0; // bytes of the process in huge pages after the page pass
+    std::string summary() const;
+};
+extern thread_local SimStats sim_stats;
+// Test hooks of the similarity: device budget in bytes instead of
+// --gpu-sim-vram-cap-mb, bytes of the sums of one device tile and of one CPU
+// worker's row buffers (0: defaults), and separate 64-bit sums where 32 bits
+// would do.
+struct SimHooks {
+    uint64_t gpu_budget_bytes = 0, gpu_tile_bytes = 0, cpu_buffer_bytes = 0;
+    bool wide = false;
+};
+extern SimHooks sim_hooks;
+// Completion without the n x n rank table of sorted_rows. Every species keeps
+// only its `width` nearest species, in the order of sorted_rows; the anchor of
+// a missing species is the first of them present in the tree and, when none
+// is, the nearest present species by the same order, found over the tree's
+// own species. completion_anchors gives, per tree, the anchor species of its
+// missing species in increasing id (what complete_tree would choose);
+// complete_tree_anchored performs the joins.
+struct CompletionStats {
+    uint64_t trees = 0, insertions = 0, list_width = 0, list_hits = 0, searches = 0,
+             search_reads = 0;
+};
+std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &,
+                                                const SimilarityMatrix &, bool scoped,
+                                                const Config &, CompletionStats * = nullptr,
+                                                size_t width = 64);
+void complete_tree_anchored(Tree &, const std::vector<Id> &anchors, size_t, bool scoped);
+// The merges of upgma(Matrix) on S2's matrix, with the rows walked in
+// increasing species id and the passes over long rows shared by a team.
+Tree upgma(SimilarityMatrix, const Config &);
+// UPGMA rows with at least this many active species are scanned and updated
+// in blocks of a quarter of it on several workers (test hook; default 1024).
+extern size_t upgma_split_rows;
 void add_s4_candidates(CandidateSpace &, const std::vector<Tree> &, const Registry &,
                        const Config &, Scope = Scope::LINEAGE);
 std::vector<Tree> generate_s6(const std::vector<Tree> &, const Registry &, const Config &,
@@ -250,6 +390,9 @@ std::vector<Split> cuda_cross_candidates(const CandidateSpace &, const Config &)
 std::vector<Score> cuda_weights(const CandidateSpace &, const Observations &,
                                 const std::vector<Id> &, const Config &);
 bool cuda_triplet_matrix(const std::vector<Tree> &, size_t, const Config &, Matrix &);
+// S2's matrix of a prepared forest, which it uses up: the occurrences are
+// reordered and the trees released once they are on the device.
+bool cuda_sim_matrix(SimForest &, const Config &, SimilarityMatrix &);
 struct Focus {
     size_t n = 0;
     std::vector<Id> selected;

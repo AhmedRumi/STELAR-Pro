@@ -6,6 +6,7 @@
 #include "stelar/sparse_placement.hpp"
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <numeric>
@@ -1662,6 +1663,430 @@ bool cuda_triplet_matrix(const std::vector<Tree> &trees, size_t n, const Config 
     consume(batch);
     for (size_t i = 0; i < pairs; ++i)
         output.values[i] = denominators[i] ? output.values[i] / double(denominators[i]) : 0;
+    return true;
+}
+
+namespace {
+// S2's triplet similarity from flat trees (SimForest, core.hpp). One thread
+// takes one leaf whose species a has its row in the current tile and meets
+// every other leaf of its tree: the running maximum of the gaps from its own
+// leaf is the leaf count of the LCA with the leaf reached, whose species b
+// gets k - |LCA| and k - 2 when b > a. All writes of a thread stay in row a,
+// so a tile is a range of rows, and the sums are integers added with
+// atomicAdd: their order does not matter.
+//
+// The additions are nearly all of the kernel's time, and what they cost
+// depends on where they land. So every thread walks the positions j of its
+// tree in the same order, first upwards (acting on j > its leaf), then
+// downwards (j < its leaf), and the tile is stored by column: the threads of a
+// block, which hold the tile's leaves of one tree, then add at the same moment
+// to the same column, a strip of one cell per tile row.
+//
+// A tile of a very large matrix has few rows and so few threads that the
+// device is not filled. A launch then cuts every tree into `parts` segments
+// of positions and gives a leaf one thread per segment: the thread starts from
+// the largest gap between its leaf and the segment, read from the per-block
+// maxima of the forest, and walks only the segment, in the same order as the
+// other threads of its tree.
+struct SimDeviceTree {
+    uint64_t start;  // leaf offset inside the uploaded batch
+    uint64_t blocks; // offset of its block maxima inside the uploaded batch
+    uint32_t leaves, unused;
+};
+// Largest of gap[lo .. hi - 1] (0 when empty); wide[b] is the largest of the
+// 32 gaps of block b, for the first `full` blocks.
+__device__ __forceinline__ uint32_t sim_gap_max(const uint32_t *gap, const uint32_t *wide,
+                                                uint32_t full, uint32_t lo, uint32_t hi) {
+    uint32_t size = 0;
+    while (lo < hi && (lo & 31))
+        size = max(size, gap[lo++]);
+    while (lo + 32 <= hi && (lo >> 5) < full) {
+        size = max(size, wide[lo >> 5]);
+        lo += 32;
+    }
+    while (lo < hi)
+        size = max(size, gap[lo++]);
+    return size;
+}
+template <bool PACKED> struct SimAdd {
+    U64 *cells, *denominators;
+    __device__ __forceinline__ void operator()(uint64_t at, uint32_t numerator,
+                                               uint32_t denominator) const {
+        if (PACKED)
+            atomicAdd(cells + at, U64(denominator) << 32 | numerator);
+        else {
+            atomicAdd(cells + at, U64(numerator));
+            atomicAdd(denominators + at, U64(denominator));
+        }
+    }
+};
+// Tile cell of (a, b), b > a: column b - first_row - 1, row a - first_row.
+// Thread `at` takes leaf at % count and segment at / count, so that a block
+// holds the leaves of one tree for one segment.
+template <bool PACKED>
+__global__ void sim_accumulate_kernel(const SimOccurrence *occurrences, size_t count,
+                                      uint32_t parts, uint32_t first_tree,
+                                      const SimDeviceTree *trees, const Id *species,
+                                      const uint32_t *gaps, const uint32_t *maxima,
+                                      uint32_t first_row, uint32_t rows, U64 *cells,
+                                      U64 *denominators) {
+    const size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (at >= count * parts)
+        return;
+    const SimOccurrence occurrence = occurrences[at % count];
+    const uint32_t part = uint32_t(at / count);
+    const SimDeviceTree tree = trees[occurrence.tree - first_tree];
+    const Id *taxa = species + tree.start;
+    const uint32_t *gap = gaps + tree.start;
+    const uint32_t k = tree.leaves, leaf = occurrence.leaf;
+    const uint32_t from = uint32_t(uint64_t(k) * part / parts),
+                   to = uint32_t(uint64_t(k) * (part + 1) / parts);
+    if (from >= to)
+        return;
+    const uint32_t *wide = maxima + tree.blocks;
+    const uint32_t full = k / 32;
+    const Id a = taxa[leaf];
+    const uint64_t row = a - first_row;
+    const SimAdd<PACKED> add{cells, denominators};
+    if (leaf + 1 < to) { // upwards: the positions of the segment above the leaf
+        uint32_t size = leaf < from ? sim_gap_max(gap, wide, full, leaf, from - 1) : 0;
+        for (uint32_t j = from; j < to; ++j)
+            if (j > leaf) {
+                size = max(size, gap[j - 1]);
+                const Id b = taxa[j];
+                if (b > a)
+                    add(uint64_t(b - first_row - 1) * rows + row, k - size, k - 2);
+            }
+    }
+    if (leaf > from) { // downwards: the positions of the segment below the leaf
+        uint32_t size = leaf >= to ? sim_gap_max(gap, wide, full, to, leaf) : 0;
+        for (uint32_t j = to; j-- > from;)
+            if (j < leaf) {
+                size = max(size, gap[j]);
+                const Id b = taxa[j];
+                if (b > a)
+                    add(uint64_t(b - first_row - 1) * rows + row, k - size, k - 2);
+            }
+    }
+}
+// The integer sums of a tile become its similarities, written row by row in
+// the order of the packed upper triangle (one block row per tile row). Both
+// sums are below 2^53, so the conversions are exact and the IEEE division
+// gives the double the CPU computes.
+template <bool PACKED>
+__global__ void sim_divide_kernel(const U64 *cells, const U64 *denominators, uint32_t first_row,
+                                  uint32_t rows, uint32_t n, uint64_t tile_base, double *out) {
+    const uint32_t a = first_row + blockIdx.y;
+    const uint64_t column = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t b = uint64_t(first_row) + 1 + column;
+    if (b >= n || b <= a)
+        return;
+    const uint64_t at = column * rows + blockIdx.y;
+    const U64 cell = cells[at];
+    const U64 numerator = PACKED ? cell & 0xffffffffULL : cell;
+    const U64 denominator = PACKED ? cell >> 32 : denominators[at];
+    out[uint64_t(a) * n - uint64_t(a) * (uint64_t(a) + 1) / 2 - tile_base + (b - a - 1)] =
+        denominator ? double(numerator) / double(denominator) : 0.0;
+}
+} // namespace
+
+// Device memory, within similarity_budget (--gpu-sim-vram-cap-mb): the trees
+// take 8 bytes per leaf and 16 per tree and stay on the device when they fit
+// three quarters of the budget (else batches of a quarter of it are uploaded
+// again for every tile); a tile is a range of R rows of the upper triangle,
+// stored by column over all columns right of its first row (8 bytes per cell,
+// 16 when a sum may pass 32 bits), plus its rows as doubles in packed order
+// and 8 bytes per leaf of the tile's species; a tile has at most
+// --gpu-dist-tile-size rows. The host holds the forest and the matrix; every
+// tile is divided on the device and copied straight into the matrix, so no
+// table of sums or denominators of the whole triangle exists anywhere.
+bool cuda_sim_matrix(SimForest &forest, const Config &cfg, SimilarityMatrix &output) {
+    if (!cuda_available())
+        return false;
+    const size_t n = forest.taxa;
+    if (n > UINT32_MAX)
+        throw std::length_error("too many CUDA taxa");
+    if (!forest.exact())
+        return false; // sums beyond 2^53: the reference path decides the rounding
+    const auto started = std::chrono::steady_clock::now();
+    auto since = [](std::chrono::steady_clock::time_point from) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    };
+    output = SimilarityMatrix(n);
+    SimStats stats;
+    stats.cuda = true;
+    const size_t count = forest.trees();
+    const bool packed = forest.packed() && !sim_hooks.wide;
+    stats.packed = packed;
+    stats.trees = count;
+    stats.leaves = forest.species.size();
+    stats.pairs = forest.pairs;
+    stats.host_bytes = forest.bytes();
+    if (n < 2 || !count) {
+        sim_stats = stats;
+        return true;
+    }
+    const size_t limit = sim_hooks.gpu_budget_bytes ? size_t(sim_hooks.gpu_budget_bytes)
+                                                    : similarity_budget(cfg);
+    const size_t cell = packed ? sizeof(U64) : 2 * sizeof(U64);
+    auto tree_bytes = [&](size_t from, size_t to) {
+        return size_t(forest.offsets[to] - forest.offsets[from]) * (sizeof(Id) + sizeof(uint32_t)) +
+               size_t(forest.block_offsets[to] - forest.block_offsets[from]) * sizeof(uint32_t) +
+               (to - from) * sizeof(SimDeviceTree);
+    };
+    auto row_offset = [n](size_t a) { return a * n - a * (a + 1) / 2; };
+    // device bytes of the tile of rows [from, to): the sums by column, the
+    // doubles in packed order, the leaves of its species
+    auto sum_bytes = [&](size_t from, size_t to) { return (to - from) * (n - 1 - from) * cell; };
+    auto tile_cost = [&](size_t from, size_t to) {
+        return sum_bytes(from, to) + (row_offset(to) - row_offset(from)) * sizeof(double) +
+               size_t(forest.rows[to] - forest.rows[from]) * sizeof(SimOccurrence);
+    };
+    size_t longest_row = 0;
+    for (size_t a = 0; a + 1 < n; ++a)
+        longest_row = std::max(longest_row, tile_cost(a, a + 1));
+    // Tree batches: everything stays on the device when it leaves a quarter
+    // of the budget (and at least one row) to the tiles.
+    std::vector<size_t> batch_start{0};
+    size_t batch_bytes = tree_bytes(0, count);
+    if (batch_bytes <= limit / 4 * 3 && batch_bytes + longest_row <= limit)
+        batch_start.push_back(count);
+    else {
+        if (tree_bytes(0, 1) > limit / 2) // the first tree is the largest
+            throw CudaMemoryError("one similarity tree exceeds CUDA staging cap; use CPU or "
+                                  "raise --gpu-sim-vram-cap-mb");
+        batch_bytes = 0;
+        for (size_t from = 0; from < count;) {
+            size_t to = from + 1;
+            while (to < count && tree_bytes(from, to + 1) <= limit / 4)
+                ++to;
+            batch_bytes = std::max(batch_bytes, tree_bytes(from, to));
+            batch_start.push_back(to);
+            from = to;
+        }
+    }
+    // Row tiles in what the trees leave of the budget.
+    const size_t room = limit - batch_bytes;
+    if (longest_row > room)
+        throw CudaMemoryError("one similarity row exceeds the CUDA budget; use CPU or raise "
+                              "--gpu-sim-vram-cap-mb");
+    // The sums of a tile stay near the device's cache: the atomic additions
+    // are most of the kernel's time, and on an RTX 4090 at 20,000 species
+    // tiles of 8 / 16 / 32 / 64 / 128 MiB of sums take 1.80 / 1.69 / 1.61 /
+    // 2.22 / 6.04 s in all. When the trees are uploaded again for every tile,
+    // few large tiles cost less.
+    const size_t sum_target = sim_hooks.gpu_tile_bytes ? size_t(sim_hooks.gpu_tile_bytes)
+                              : batch_start.size() == 2 ? size_t(32) << 20
+                                                        : room;
+    const size_t row_cap = cfg.gpu_tile > 0 ? size_t(cfg.gpu_tile) : n;
+    std::vector<size_t> tile_start{0};
+    size_t largest_cells = 0, largest_sums = 0, largest_occurrences = 0;
+    for (size_t from = 0; from + 1 < n;) {
+        size_t to = from + 1; // one row always fits (checked above)
+        while (to + 1 < n && to - from < row_cap && to - from < 65535 &&
+               sum_bytes(from, to + 1) <= sum_target && tile_cost(from, to + 1) <= room)
+            ++to;
+        largest_cells = std::max(largest_cells, row_offset(to) - row_offset(from));
+        largest_sums = std::max(largest_sums, (to - from) * (n - 1 - from));
+        largest_occurrences =
+            std::max(largest_occurrences, size_t(forest.rows[to] - forest.rows[from]));
+        stats.tile_rows = std::max<uint64_t>(stats.tile_rows, to - from);
+        tile_start.push_back(to);
+        from = to;
+    }
+    const size_t tiles = tile_start.size() - 1, batches = batch_start.size() - 1;
+    stats.tiles = tiles;
+    stats.batches = batches;
+    // The leaves of a tile's species, tree by tree, so that a thread block
+    // reads one tree (or a few) and the trees of a batch are contiguous; and
+    // by species inside a tree: the threads of a warp then add to
+    // neighbouring rows of the column they have reached, a few cache sectors
+    // instead of one per thread.
+    const auto prepare_from = std::chrono::steady_clock::now();
+    parallel_for(tiles, cfg.threads, [&](size_t tile) {
+        std::sort(forest.occurrences.begin() + forest.rows[tile_start[tile]],
+                  forest.occurrences.begin() + forest.rows[tile_start[tile + 1]],
+                  [&](const SimOccurrence &x, const SimOccurrence &y) {
+                      if (x.tree != y.tree)
+                          return x.tree < y.tree;
+                      return forest.species[forest.offsets[x.tree] + x.leaf] <
+                             forest.species[forest.offsets[y.tree] + y.leaf];
+                  });
+    });
+    // Threads a launch should have, and the most segments per tree.
+    const size_t fill_threads = size_t(1) << 20, max_parts = 64;
+    DeviceArray<Id> species;
+    DeviceArray<uint32_t> gaps, maxima;
+    DeviceArray<SimDeviceTree> device_trees;
+    // The leaf lists of all tiles go to the device at once when they fit
+    // beside the trees and the largest tile; the host then holds nothing of
+    // the forest while the matrix's pages come in. Otherwise a tile's list is
+    // uploaded when its turn comes.
+    const size_t all_leaves = forest.occurrences.size();
+    const bool leaves_resident =
+        batches == 1 &&
+        batch_bytes + all_leaves * sizeof(SimOccurrence) + largest_sums * cell +
+                largest_cells * sizeof(double) <=
+            limit;
+    DeviceArray<SimOccurrence> occurrences(leaves_resident ? all_leaves : largest_occurrences);
+    DeviceArray<U64> cells(largest_sums), denominators(packed ? 0 : largest_sums);
+    DeviceArray<double> doubles(largest_cells);
+    std::vector<SimDeviceTree> host_trees;
+    double transfer = 0, kernel = 0;
+    auto upload_batch = [&](size_t batch) {
+        const auto from_time = std::chrono::steady_clock::now();
+        const size_t from = batch_start[batch], to = batch_start[batch + 1];
+        const uint64_t base = forest.offsets[from], leaves = forest.offsets[to] - base;
+        const uint64_t block_base = forest.block_offsets[from];
+        host_trees.resize(to - from);
+        for (size_t t = from; t < to; ++t)
+            host_trees[t - from] = {forest.offsets[t] - base, forest.block_offsets[t] - block_base,
+                                    uint32_t(forest.offsets[t + 1] - forest.offsets[t]), 0};
+        species.upload(forest.species.data() + base, leaves);
+        gaps.upload(forest.gaps.data() + base, leaves);
+        maxima.upload(forest.block_gaps.data() + block_base,
+                      forest.block_offsets[to] - block_base);
+        device_trees.upload(host_trees);
+        transfer += since(from_time);
+    };
+    if (batches == 1) {
+        upload_batch(0);
+        // The trees stay on the device: their host copy is not read again.
+        // The caller builds the forest anew should it need the CPU after a
+        // failure here.
+        std::vector<Id>().swap(forest.species);
+        std::vector<uint32_t>().swap(forest.gaps);
+        std::vector<Id>().swap(forest.block_species);
+        std::vector<uint32_t>().swap(forest.block_gaps);
+        if (leaves_resident) {
+            const auto from_time = std::chrono::steady_clock::now();
+            occurrences.upload(forest.occurrences.data(), all_leaves);
+            transfer += since(from_time);
+            std::vector<SimOccurrence>().swap(forest.occurrences);
+        }
+    }
+    stats.prepare_seconds = since(prepare_from);
+    stats.device_bytes = batch_bytes + occurrences.bytes() + cells.bytes() +
+                         denominators.bytes() + doubles.bytes();
+    // The matrix is untouched zero pages. Another thread makes them resident,
+    // first pages first, so that the downloads do not take every fault. The
+    // pass starts only now: while it runs, a call that changes the address
+    // space (an allocation, a device buffer) waits for it.
+    bool populated = false;
+    double populate_seconds = 0;
+    uint64_t huge_bytes = 0;
+    auto populate = [&] {
+        const auto from = std::chrono::steady_clock::now();
+        populated = output.values.populate(cfg.threads);
+        populate_seconds = since(from);
+#if defined(__linux__)
+        if (std::FILE *rollup = std::fopen("/proc/self/smaps_rollup", "r")) {
+            char line[256];
+            unsigned long long kib = 0;
+            while (std::fgets(line, sizeof line, rollup))
+                if (std::sscanf(line, "AnonHugePages: %llu kB", &kib) == 1)
+                    huge_bytes = uint64_t(kib) << 10;
+            std::fclose(rollup);
+        }
+#endif
+    };
+    struct Joined {
+        std::thread thread;
+        ~Joined() {
+            if (thread.joinable())
+                thread.join();
+        }
+    } warm;
+    warm.thread = std::thread(populate);
+    for (size_t tile = 0; tile < tiles; ++tile) {
+        const size_t first = tile_start[tile], last = tile_start[tile + 1];
+        const size_t base = row_offset(first), tile_cells = row_offset(last) - base;
+        if (forest.rows[first] == forest.rows[last] || !tile_cells)
+            continue; // no leaf of these species: the cells stay 0
+        const SimOccurrence *begin = leaves_resident ? nullptr
+                                                     : forest.occurrences.data() + forest.rows[first],
+                            *end = leaves_resident ? nullptr
+                                                   : forest.occurrences.data() + forest.rows[last];
+        const size_t rows = last - first, columns = n - 1 - first;
+        auto tile_time = std::chrono::steady_clock::now();
+        cells.clear(rows * columns);
+        if (!packed)
+            denominators.clear(rows * columns);
+        transfer += since(tile_time);
+        for (size_t batch = 0; batch < batches; ++batch) {
+            const uint32_t from = uint32_t(batch_start[batch]), to = uint32_t(batch_start[batch + 1]);
+            // the tile's leaves of this batch of trees, on the device
+            const SimOccurrence *leaves = occurrences.data();
+            size_t active = 0;
+            if (leaves_resident) { // one batch: the whole tile
+                leaves += forest.rows[first];
+                active = forest.rows[last] - forest.rows[first];
+            } else {
+                auto before = [](const SimOccurrence &o, uint32_t tree) { return o.tree < tree; };
+                const SimOccurrence *lo = std::lower_bound(begin, end, from, before),
+                                    *hi = std::lower_bound(lo, end, to, before);
+                if (lo == hi)
+                    continue;
+                if (batches > 1)
+                    upload_batch(batch);
+                tile_time = std::chrono::steady_clock::now();
+                active = hi - lo;
+                occurrences.upload(lo, active);
+                transfer += since(tile_time);
+            }
+            tile_time = std::chrono::steady_clock::now();
+            // enough threads to fill the device, whatever the rows of the tile
+            const uint32_t parts = uint32_t(std::min<size_t>(
+                max_parts, std::max<size_t>(1, (fill_threads + active - 1) / active)));
+            stats.parts = std::max<uint64_t>(stats.parts, parts);
+            const unsigned blocks =
+                static_cast<unsigned>((active * parts + block_size - 1) / block_size);
+            if (packed)
+                sim_accumulate_kernel<true><<<blocks, block_size>>>(
+                    leaves, active, parts, from, device_trees.data(), species.data(),
+                    gaps.data(), maxima.data(), uint32_t(first), uint32_t(rows), cells.data(),
+                    nullptr);
+            else
+                sim_accumulate_kernel<false><<<blocks, block_size>>>(
+                    leaves, active, parts, from, device_trees.data(), species.data(),
+                    gaps.data(), maxima.data(), uint32_t(first), uint32_t(rows), cells.data(),
+                    denominators.data());
+            check(cudaGetLastError(), "launch triplet similarity");
+            check(cudaDeviceSynchronize(), "triplet similarity");
+            kernel += since(tile_time);
+            ++stats.launches;
+        }
+        tile_time = std::chrono::steady_clock::now();
+        const dim3 grid(static_cast<unsigned>((columns + block_size - 1) / block_size),
+                        static_cast<unsigned>(rows));
+        if (packed)
+            sim_divide_kernel<true><<<grid, block_size>>>(cells.data(), nullptr, uint32_t(first),
+                                                          uint32_t(rows), uint32_t(n), base,
+                                                          doubles.data());
+        else
+            sim_divide_kernel<false><<<grid, block_size>>>(cells.data(), denominators.data(),
+                                                           uint32_t(first), uint32_t(rows),
+                                                           uint32_t(n), base, doubles.data());
+        check(cudaGetLastError(), "launch similarity division");
+        check(cudaDeviceSynchronize(), "similarity division");
+        kernel += since(tile_time);
+        tile_time = std::chrono::steady_clock::now();
+        check(cudaMemcpy(output.values.data() + base, doubles.data(), tile_cells * sizeof(double),
+                         cudaMemcpyDeviceToHost),
+              "download similarity tile");
+        transfer += since(tile_time);
+    }
+    const auto tail = std::chrono::steady_clock::now();
+    if (warm.thread.joinable())
+        warm.thread.join();
+    stats.finish_seconds = since(tail);
+    stats.populated = populated;
+    stats.populate_seconds = populate_seconds;
+    stats.huge_bytes = huge_bytes;
+    stats.kernel_seconds = kernel;
+    stats.transfer_seconds = transfer;
+    stats.seconds = since(started);
+    sim_stats = stats;
     return true;
 }
 

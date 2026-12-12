@@ -40,20 +40,27 @@ $(BUILD)/test_placement: test/test_placement.cpp src/s6.cpp include/stelar/spars
 $(BUILD)/test_placement_cuda: test/test_placement.cpp src/s6.cpp include/stelar/sparse_placement.hpp $(filter-out $(BUILD)/s6.o,$(OBJECTS)) $(BUILD)/cuda.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -c $< -o $(BUILD)/test_placement_cuda.o
 	$(NVCC) -std=c++17 -Xcompiler=-pthread $(BUILD)/test_placement_cuda.o $(filter-out $(BUILD)/s6.o,$(OBJECTS)) $(BUILD)/cuda.o -o $@
+$(BUILD)/test_s2sim: test/test_s2sim.cpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $^ -o $@
+$(BUILD)/test_s2sim_cuda: test/test_s2sim.cpp $(OBJECTS) $(BUILD)/cuda.o | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -c $< -o $(BUILD)/test_s2sim_cuda.o
+	$(NVCC) -std=c++17 -Xcompiler=-pthread $(BUILD)/test_s2sim_cuda.o $(OBJECTS) $(BUILD)/cuda.o -o $@
 $(BUILD)/test_cuda: test/test_cuda.cpp $(OBJECTS) $(BUILD)/cuda.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $(BUILD)/test_cuda.o
 	$(NVCC) -std=c++17 -Xcompiler=-pthread $(BUILD)/test_cuda.o $(OBJECTS) $(BUILD)/cuda.o -o $@
-test: cpu $(BUILD)/test_s4 $(BUILD)/test_core $(BUILD)/test_s6 $(BUILD)/test_indexed $(BUILD)/test_placement $(BUILD)/test_preprocessing
+test: cpu $(BUILD)/test_s4 $(BUILD)/test_core $(BUILD)/test_s6 $(BUILD)/test_indexed $(BUILD)/test_placement $(BUILD)/test_preprocessing $(BUILD)/test_s2sim
 	$(BUILD)/test_core
 	$(BUILD)/test_s4
 	$(BUILD)/test_s6
 	$(BUILD)/test_indexed
 	$(BUILD)/test_placement
 	$(BUILD)/test_preprocessing
+	$(BUILD)/test_s2sim --scratch $(BUILD)
 	python3 test/parity.py --native bin/stelar-pro-cpp-cpu --output $(BUILD)/parity
-test-gpu: gpu $(BUILD)/test_cuda $(BUILD)/test_indexed_cuda $(BUILD)/test_placement_cuda
+test-gpu: gpu $(BUILD)/test_cuda $(BUILD)/test_indexed_cuda $(BUILD)/test_placement_cuda $(BUILD)/test_s2sim_cuda
 	$(BUILD)/test_cuda
 	$(BUILD)/test_indexed_cuda --gpu
 	$(BUILD)/test_placement_cuda --gpu
+	$(BUILD)/test_s2sim_cuda --gpu
 clean:
 	$(RM) $(BUILD)/*.o $(BUILD)/test_s4 bin/stelar-pro-cpp bin/stelar-pro-cpp-cpu
