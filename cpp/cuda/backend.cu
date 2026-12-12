@@ -685,15 +685,32 @@ struct PackedCompact {
     std::vector<CompactBip> candidates;
     std::vector<CompactPart> parts;
     std::unordered_map<const IndexedTree *, Id> tree_ids;
-    explicit PackedCompact(size_t n) : taxa(n) {}
+    // With share_identical, trees with the same leaf order share one packed
+    // tree (S2: a complete single-copy DISCO component repeats its gene tree),
+    // which halves the rows the kernel reads at random.
+    bool share_identical = false;
+    std::unordered_map<uint64_t, std::vector<std::pair<const IndexedTree *, Id>>> same_order;
+    explicit PackedCompact(size_t n, bool share = false) : taxa(n), share_identical(share) {}
     Id append_tree(const std::shared_ptr<const IndexedTree> &owner) {
         const IndexedTree *key = owner.get();
         auto found = tree_ids.find(key);
         if (found != tree_ids.end())
             return found->second;
         const IndexedTree &t = *owner;
+        uint64_t hash = 1469598103934665603ULL;
+        if (share_identical) {
+            for (Id x : t.leaves)
+                hash = (hash ^ x) * 1099511628211ULL;
+            for (const auto &known : same_order[hash])
+                if (known.first->leaves == t.leaves) {
+                    tree_ids.emplace(key, known.second);
+                    return known.second;
+                }
+        }
         Id id = static_cast<Id>(trees.size());
         tree_ids.emplace(key, id);
+        if (share_identical)
+            same_order[hash].emplace_back(&t, id);
         // The high bit marks a duplicate-row offset. Very large trees use the
         // general exact indexed kernel instead of truncating positions.
         if (t.leaves.size() >= duplicate_row_flag)
@@ -868,26 +885,200 @@ __global__ void compact_weight_block_kernel(CompactView view, const CompactBip *
     if (!threadIdx.x)
         output[candidate_id] = sums[0];
 }
+// Flat single-copy layout for S2, as in STELAR-X's smaller-side traversal:
+// every packed tree has a leaf-order row and an inverse-position row of stride
+// `taxa`, so an intersection reads one leaf and one inverse entry per step and
+// no per-tree record. Bipartitions are 32-byte aligned for vector loads.
+struct alignas(16) FlatBip {
+    Id left_tree, left_lo, left_hi, right_tree, right_lo, right_hi, frequency, unused;
+};
+struct FlatView {
+    const Id *__restrict__ order;
+    const Id *__restrict__ inverse;
+    size_t taxa;
+};
+__device__ __forceinline__ U64 flat_intersection(const FlatView &v, Id tree_a, Id lo_a,
+                                                 Id hi_a, Id tree_b, Id lo_b, Id hi_b) {
+    if (hi_a - lo_a > hi_b - lo_b) {
+        Id tree = tree_a, lo = lo_a, hi = hi_a;
+        tree_a = tree_b; lo_a = lo_b; hi_a = hi_b;
+        tree_b = tree; lo_b = lo; hi_b = hi;
+    }
+    const Id *order = v.order + size_t(tree_a) * v.taxa;
+    const Id *inverse = v.inverse + size_t(tree_b) * v.taxa;
+    uint32_t count = 0;
+    for (Id pos = lo_a; pos < hi_a; ++pos) {
+        // An absent species reads none, which no range contains.
+        const Id at = inverse[order[pos]];
+        count += at >= lo_b && at < hi_b;
+    }
+    return count;
+}
+// Twice the triplet weight of one observed partition. A zero count makes its
+// product zero, so the unsigned a + b - 2 never matters when it wraps.
+__device__ __forceinline__ U64 flat_part_value(const FlatView &v, const FlatBip &c,
+                                               const FlatBip &p) {
+    const U64 a0 = flat_intersection(v, c.left_tree, c.left_lo, c.left_hi, p.left_tree,
+                                     p.left_lo, p.left_hi);
+    const U64 b1 = flat_intersection(v, c.right_tree, c.right_lo, c.right_hi, p.right_tree,
+                                     p.right_lo, p.right_hi);
+    const U64 a1 = flat_intersection(v, c.left_tree, c.left_lo, c.left_hi, p.right_tree,
+                                     p.right_lo, p.right_hi);
+    const U64 b0 = flat_intersection(v, c.right_tree, c.right_lo, c.right_hi, p.left_tree,
+                                     p.left_lo, p.left_hi);
+    return (a0 * b1 * (a0 + b1 - 2) + a1 * b0 * (a1 + b0 - 2)) * U64(p.frequency);
+}
+__global__ void flat_weight_kernel(FlatView view, const FlatBip *__restrict__ candidates,
+                                   size_t candidate_count, const FlatBip *__restrict__ parts,
+                                   size_t part_count, U64 *output) {
+    const size_t candidate_id = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (candidate_id >= candidate_count)
+        return;
+    const FlatBip c = candidates[candidate_id];
+    U64 sum = 0;
+    for (size_t i = 0; i < part_count; ++i)
+        sum += flat_part_value(view, c, parts[i]);
+    output[candidate_id] = sum;
+}
+__global__ void flat_weight_block_kernel(FlatView view, const FlatBip *__restrict__ candidates,
+                                         size_t candidate_count,
+                                         const FlatBip *__restrict__ parts, size_t part_count,
+                                         U64 *output) {
+    __shared__ U64 sums[block_size];
+    const size_t candidate_id = blockIdx.x;
+    if (candidate_id >= candidate_count)
+        return;
+    const FlatBip c = candidates[candidate_id];
+    U64 sum = 0;
+    for (size_t i = threadIdx.x; i < part_count; i += blockDim.x)
+        sum += flat_part_value(view, c, parts[i]);
+    sums[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned stride = blockDim.x / 2; stride; stride >>= 1) {
+        if (threadIdx.x < stride)
+            sums[threadIdx.x] += sums[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (!threadIdx.x)
+        output[candidate_id] = sums[0];
+}
+// S2's overflow test for the compact paths. A binary partition whose children
+// hold x and y leaves resolves x*y*(x+y-2)/2 triplets, and no split draws more
+// from it: f(p,q) = p*q*(p+q-2) is increasing and superadditive on the
+// integers, so f(a0,b1) + f(b0,a1) <= f(a0+b0, a1+b1) <= f(x,y). The sum over
+// partitions bounds every doubled weight; the general bound, total frequency
+// times n(n-1)(n-2)/3, exceeds 64 bits already near 20,000 species.
+bool compact_fits_64(const std::vector<CompactPart> &parts) {
+    const Score limit = Score(LLONG_MAX);
+    Score total = 0;
+    for (const auto &p : parts) {
+        const Score x = p.bip.left_hi - p.bip.left_lo, y = p.bip.right_hi - p.bip.right_lo;
+        total += x * y * (x + y - 2) * p.frequency; // below 2^127 per partition
+        if (total > limit)
+            return false;
+    }
+    return true;
+}
+// Runs the flat kernel when every packed tree is single-copy and the sums fit
+// 64 bits; returns false (nothing done) otherwise or when it does not fit the
+// device budget, so that the compact kernels take the call.
+bool flat_single_copy_weights(PackedCompact &packed, bool wide, const Config &cfg,
+                              std::vector<Score> &result) {
+    if (wide || !packed.previous.empty() || !packed.positions.empty())
+        return false;
+    const size_t taxa = packed.taxa, trees = packed.trees.size();
+    const size_t rows = multiply_size(trees, taxa);
+    const size_t bytes = multiply_size(rows, 2 * sizeof(Id)) +
+        multiply_size(packed.candidates.size() + packed.parts.size(), sizeof(FlatBip));
+    if (bytes > budget(cfg) / 2)
+        return false;
+    std::vector<Id> order(rows, none);
+    for (size_t t = 0; t < trees; ++t) {
+        const size_t from = packed.trees[t].leaves;
+        const size_t to = t + 1 < trees ? packed.trees[t + 1].leaves : packed.leaves.size();
+        std::copy(packed.leaves.begin() + from, packed.leaves.begin() + to,
+                  order.begin() + t * taxa);
+    }
+    std::vector<Id>().swap(packed.leaves);
+    auto flat = [](const CompactBip &b, uint32_t frequency) {
+        return FlatBip{b.left_tree, b.left_lo, b.left_hi, b.right_tree, b.right_lo, b.right_hi,
+                       frequency, 0};
+    };
+    std::vector<FlatBip> candidates, parts;
+    candidates.reserve(packed.candidates.size());
+    for (const auto &c : packed.candidates)
+        candidates.push_back(flat(c, 0));
+    std::vector<CompactBip>().swap(packed.candidates);
+    parts.reserve(packed.parts.size());
+    for (const auto &p : packed.parts)
+        parts.push_back(flat(p.bip, p.frequency));
+    std::vector<CompactPart>().swap(packed.parts);
+    DeviceArray<Id> device_order, device_inverse;
+    DeviceArray<FlatBip> device_candidates, device_parts;
+    device_order.upload(order);
+    std::vector<Id>().swap(order);
+    device_inverse.upload(packed.inverse);
+    device_candidates.upload(candidates);
+    device_parts.upload(parts);
+    const size_t count = candidates.size();
+    DeviceArray<U64> scores(count);
+    const FlatView view{device_order.data(), device_inverse.data(), taxa};
+    const bool by_block = count < 8192;
+    log(cfg, std::string("CUDA flat single-copy I2: ") + std::to_string(trees) +
+                 " packed trees, " + std::to_string(parts.size()) + " partitions, " +
+                 (by_block ? "one block per split" : "one thread per split"));
+    if (by_block)
+        flat_weight_block_kernel<<<static_cast<unsigned>(count), block_size>>>(
+            view, device_candidates.data(), count, device_parts.data(), parts.size(),
+            scores.data());
+    else
+        flat_weight_kernel<<<static_cast<unsigned>((count + block_size - 1) / block_size),
+                             block_size>>>(view, device_candidates.data(), count,
+                                           device_parts.data(), parts.size(), scores.data());
+    check(cudaGetLastError(), "launch flat single-copy I2 weights");
+    std::vector<U64> host(count);
+    scores.download(host.data(), host.size());
+    result.assign(host.begin(), host.end());
+    return true;
+}
 std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
     const Observations &obs, const std::vector<Id> &ids, const Config &cfg) {
-    PackedCompact packed(space.taxa);
+    // S2 (mode 2) shares identical trees, drops partitions that cannot hold
+    // a triplet and, for single-copy forests, uses the flat layout. All three
+    // leave every weight exactly as it was.
+    const bool s2 = cfg.mode == 2;
+    PackedCompact packed(space.taxa, s2);
     packed.candidates.reserve(ids.size());
     packed.parts.reserve(obs.partitions.size());
     for (Id id : ids) {
         const auto &s = space.splits[id];
         packed.candidates.push_back(packed.bip(space.sets, s.left, s.right));
     }
-    for (const auto &p : obs.partitions)
-        packed.parts.push_back({packed.bip(obs.sets, obs.child_sets[p.offset],
-                                          obs.child_sets[p.offset + 1]), p.frequency});
+    for (const auto &p : obs.partitions) {
+        const CompactBip bip =
+            packed.bip(obs.sets, obs.child_sets[p.offset], obs.child_sets[p.offset + 1]);
+        // Two children of at most one leaf each (a cherry) hold no triplet.
+        if (s2 && bip.left_hi - bip.left_lo < 2 && bip.right_hi - bip.right_lo < 2)
+            continue;
+        packed.parts.push_back({bip, p.frequency});
+    }
+    const bool wide = cfg.score_type == "int128" || cfg.score_type == "i128" ||
+                      cfg.score_type == "exact" ||
+                      (s2 ? !compact_fits_64(packed.parts)
+                          : maximum_two_score(obs, space.taxa) > Score(LLONG_MAX));
+    std::vector<Score> result(ids.size());
+    if (s2 && flat_single_copy_weights(packed, wide, cfg, result)) {
+        for (auto &score : result) {
+            if (score & 1)
+                throw std::runtime_error("nonintegral doubled flat CUDA triplet weight");
+            score >>= 1;
+        }
+        return result;
+    }
     if (packed.bytes() > budget(cfg) / 2)
         throw CudaMemoryError("compact I2 forest exceeds CUDA budget");
     DeviceCompact device;
     device.upload(packed);
-    const bool wide = maximum_two_score(obs, space.taxa) > Score(LLONG_MAX) ||
-                      cfg.score_type == "int128" || cfg.score_type == "i128" ||
-                      cfg.score_type == "exact";
-    std::vector<Score> result(ids.size());
     const bool by_block = ids.size() < 8192;
     const unsigned blocks = static_cast<unsigned>(by_block ? ids.size() :
         (ids.size() + block_size - 1) / block_size);

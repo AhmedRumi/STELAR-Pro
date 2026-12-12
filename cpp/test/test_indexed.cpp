@@ -1,4 +1,6 @@
 #include "stelar/core.hpp"
+#include <algorithm>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <numeric>
@@ -577,6 +579,69 @@ void streamed_focus(bool gpu) {
     std::cout << "I2 bounded 1 MiB nonresident focused index/cache staging PASS\n";
 }
 } // namespace
+// S2's flat single-copy CUDA path (shared identical trees, no cherries) must
+// give every weight of the CPU oracle, for splits scored by blocks and by
+// threads, with incomplete trees and with candidate trees that repeat genes.
+std::string random_newick(std::vector<std::string> names, std::mt19937 &random) {
+    std::shuffle(names.begin(), names.end(), random);
+    std::function<std::string(size_t, size_t)> build = [&](size_t lo, size_t hi) {
+        if (hi - lo == 1)
+            return names[lo];
+        const size_t cut = lo + 1 + random() % (hi - lo - 1);
+        return "(" + build(lo, cut) + "," + build(cut, hi) + ")";
+    };
+    return build(0, names.size()) + ";";
+}
+void flat_single_copy(bool gpu) {
+    if (!gpu)
+        return;
+    std::mt19937 random(20261213);
+    Registry registry;
+    std::vector<std::string> names;
+    for (Id t = 0; t < 48; ++t) {
+        names.push_back("t" + std::to_string(t));
+        registry.add(names.back());
+    }
+    std::vector<Tree> genes;
+    for (int g = 0; g < 40; ++g) {
+        auto present = names;
+        if (g % 5 == 0)
+            present.resize(30 + g % 11); // incomplete trees leave rows partly empty
+        genes.push_back(parse_newick(random_newick(present, random), registry, false, false));
+    }
+    genes.push_back(genes[3]);
+    auto observations = build_observations(genes, Intersection::I2);
+    CandidateSpace space(registry.size(), Intersection::I2);
+    for (const auto &t : genes)
+        space.add_tree(t, true); // separate candidate trees with the genes' leaf orders
+    for (int extra = 0; extra < 400; ++extra) // past 8192 splits: one thread per split
+        space.add_tree(parse_newick(random_newick(names, random), registry, false, false), true);
+    ensure(space.splits.size() > 8192, "flat single-copy fixture needs the per-thread kernel (" +
+                                           std::to_string(space.splits.size()) + " splits)");
+    Config cfg;
+    cfg.quiet = true;
+    cfg.threads = 4;
+    cfg.intersection = Intersection::I2;
+    cfg.compute = Config::GPU;
+    cfg.gpu_strict = true;
+    std::vector<Id> all(space.splits.size()), few(300);
+    std::iota(all.begin(), all.end(), 0);
+    std::iota(few.begin(), few.end(), 0);
+    for (int mode : {2, 1}) {
+        cfg.mode = mode;
+        const auto threads = cuda_weights(space, observations, all, cfg);
+        const auto blocks = cuda_weights(space, observations, few, cfg);
+        for (size_t i = 0; i < all.size(); i += i < few.size() ? 1 : 17) {
+            const auto &s = space.splits[i];
+            const Score expected = split_weight(space.sets, s.left, s.right, observations);
+            ensure(threads[i] == expected, "flat single-copy weight mismatch " + std::to_string(i));
+            ensure(i >= few.size() || blocks[i] == expected,
+                   "flat single-copy block weight mismatch " + std::to_string(i));
+        }
+    }
+    std::cout << "I2 S2 flat single-copy CUDA weights (" << space.splits.size()
+              << " splits) PASS\n";
+}
 int main(int argc, char **argv) {
     try {
         bool gpu = argc > 1 && std::string(argv[1]) == "--gpu";
@@ -595,6 +660,7 @@ int main(int argc, char **argv) {
         cross_tree(gpu);
         wide_score(gpu);
         streamed_focus(gpu);
+        flat_single_copy(gpu);
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "I2 indexed test failure: " << error.what() << '\n';
