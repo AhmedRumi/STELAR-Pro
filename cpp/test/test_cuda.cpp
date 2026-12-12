@@ -122,6 +122,15 @@ void similarity_and_boundaries(Config cfg) {
            "CUDA matrix unavailable");
     ensure(actual.values == expected.values,
            "CUDA matrix differs from CPU at species-word boundaries");
+    Matrix reused(registry.size());
+    std::fill(reused.values.begin(), reused.values.end(), -1.0);
+    const double *reused_storage = reused.values.data();
+    ensure(cuda_triplet_matrix(components, registry.size(), cfg, reused),
+           "CUDA matrix unavailable for preallocated output");
+    ensure(reused.values.data() == reused_storage,
+           "CUDA similarity replaced an already sized output matrix");
+    ensure(reused.values == expected.values,
+           "CUDA similarity retained stale values in a reused output matrix");
     cfg.gpu_sim_cap_mb = 1;
     Matrix capped;
     ensure(cuda_triplet_matrix(components, registry.size(), cfg, capped),

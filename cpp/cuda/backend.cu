@@ -657,9 +657,9 @@ __global__ void indexed_weight_kernel(IndexedView candidate, const Id *sides, si
     if (!threadIdx.x)
         output[split] = sums[0];
 }
-// Compact I2 path: scalar ranges and direct taxon-indexed
-// occurrence vectors. A singleton is stored inline, so the common single-copy
-// lookup is precisely inverse[tree][taxon] followed by a range comparison.
+// Compact I2 path: scalar ranges and direct taxon-indexed occurrence vectors.
+// A singleton is stored as its position, just like STELAR-X. Only a species
+// with multiple copies points to a sorted variable-length position list.
 struct CompactBip {
     Id left_tree, left_lo, left_hi, right_tree, right_lo, right_hi;
 };
@@ -668,22 +668,20 @@ struct CompactPart {
     uint32_t frequency;
 };
 struct CompactTree {
-    uint64_t leaves, previous, inverse;
-    uint32_t single_copy;
+    uint64_t leaves, previous; // previous == UINT64_MAX when every species is unique
 };
-struct InverseVector {
-    Id first, begin, end;
-};
+constexpr Id duplicate_row_flag = Id(1) << 31;
 struct CompactView {
     const CompactTree *trees;
     const Id *leaves, *previous, *positions;
-    const InverseVector *inverse;
+    const Id *inverse;
+    size_t taxa;
 };
 struct PackedCompact {
     size_t taxa;
     std::vector<CompactTree> trees;
     std::vector<Id> leaves, previous, positions;
-    std::vector<InverseVector> inverse;
+    std::vector<Id> inverse;
     std::vector<CompactBip> candidates;
     std::vector<CompactPart> parts;
     std::unordered_map<const IndexedTree *, Id> tree_ids;
@@ -696,21 +694,34 @@ struct PackedCompact {
         const IndexedTree &t = *owner;
         Id id = static_cast<Id>(trees.size());
         tree_ids.emplace(key, id);
-        trees.push_back({leaves.size(), previous.size(), inverse.size(),
-                         uint32_t(t.leaves.size() == t.taxa.size())});
+        // The high bit marks a duplicate-row offset. Very large trees use the
+        // general exact indexed kernel instead of truncating positions.
+        if (t.leaves.size() >= duplicate_row_flag)
+            throw CudaMemoryError("compact I2 tree exceeds encoded position range");
+        bool single_copy = t.leaves.size() == t.taxa.size();
+        trees.push_back({leaves.size(), single_copy ? UINT64_MAX : previous.size()});
         leaves.insert(leaves.end(), t.leaves.begin(), t.leaves.end());
-        previous.insert(previous.end(), t.previous.begin(), t.previous.end());
-        const size_t position_base = positions.size();
-        positions.insert(positions.end(), t.positions.begin(), t.positions.end());
-        inverse.resize(inverse.size() + taxa, InverseVector{none, 0, 0});
-        const size_t inverse_base = trees.back().inverse;
+        if (!single_copy)
+            previous.insert(previous.end(), t.previous.begin(), t.previous.end());
+        const size_t inverse_base = inverse.size();
+        inverse.resize(add_size(inverse_base, taxa), none);
         for (size_t row = 0; row < t.taxa.size(); ++row) {
             Id taxon = t.taxa[row];
             if (taxon >= taxa)
                 throw std::out_of_range("compact I2 taxon exceeds species universe");
             uint32_t begin = t.offsets[row], end = t.offsets[row + 1];
-            inverse[inverse_base + taxon] = {t.positions[begin],
-                static_cast<Id>(position_base + begin), static_cast<Id>(position_base + end)};
+            if (end - begin == 1) {
+                inverse[inverse_base + taxon] = t.positions[begin];
+            } else {
+                size_t offset = positions.size();
+                if (offset >= duplicate_row_flag - 1 ||
+                    end - begin > duplicate_row_flag - 1 - offset)
+                    throw CudaMemoryError("compact I2 duplicate rows exceed encoded offset range");
+                positions.push_back(end - begin);
+                positions.insert(positions.end(), t.positions.begin() + begin,
+                                 t.positions.begin() + end);
+                inverse[inverse_base + taxon] = duplicate_row_flag | static_cast<Id>(offset);
+            }
         }
         return id;
     }
@@ -722,8 +733,7 @@ struct PackedCompact {
     }
     size_t bytes() const {
         return trees.size() * sizeof(CompactTree) +
-               (leaves.size() + previous.size() + positions.size()) * sizeof(Id) +
-               inverse.size() * sizeof(InverseVector) +
+               (leaves.size() + previous.size() + positions.size() + inverse.size()) * sizeof(Id) +
                candidates.size() * sizeof(CompactBip) + parts.size() * sizeof(CompactPart);
     }
 };
@@ -747,10 +757,12 @@ bool compact_i2_eligible(const CandidateSpace &space, const Observations &obs,
 struct DeviceCompact {
     DeviceArray<CompactTree> trees;
     DeviceArray<Id> leaves, previous, positions;
-    DeviceArray<InverseVector> inverse;
+    DeviceArray<Id> inverse;
     DeviceArray<CompactBip> candidates;
     DeviceArray<CompactPart> parts;
+    size_t packed_taxa = 0;
     void upload(const PackedCompact &p) {
+        packed_taxa = p.taxa;
         trees.upload(p.trees);
         leaves.upload(p.leaves);
         previous.upload(p.previous);
@@ -760,18 +772,21 @@ struct DeviceCompact {
         parts.upload(p.parts);
     }
     CompactView view() const {
-        return {trees.data(), leaves.data(), previous.data(), positions.data(), inverse.data()};
+        return {trees.data(), leaves.data(), previous.data(), positions.data(), inverse.data(),
+                packed_taxa};
     }
 };
-__device__ __forceinline__ Id compact_first(const CompactView &v, CompactTree tree,
-                                             Id taxon, Id lo, Id hi) {
-    InverseVector row = v.inverse[tree.inverse + taxon];
-    if (row.first == none)
-        return none;
-    if (row.end - row.begin == 1)
-        return row.first >= lo && row.first < hi ? row.first : none;
-    uint32_t found = index_lower_bound(v.positions, row.begin, row.end, lo);
-    return found < row.end && v.positions[found] < hi ? v.positions[found] : none;
+__device__ __forceinline__ bool compact_contains(const CompactView &v, Id tree,
+                                                   Id taxon, Id lo, Id hi) {
+    Id row = v.inverse[size_t(tree) * v.taxa + taxon];
+    if (row == none)
+        return false;
+    if (!(row & duplicate_row_flag))
+        return row >= lo && row < hi;
+    Id begin = (row & ~duplicate_row_flag);
+    Id end = begin + 1 + v.positions[begin];
+    Id found = index_lower_bound(v.positions, begin + 1, end, lo);
+    return found < end && v.positions[found] < hi;
 }
 __device__ __forceinline__ uint32_t compact_intersection(const CompactView &v,
     Id tree_a, Id lo_a, Id hi_a, Id tree_b, Id lo_b, Id hi_b) {
@@ -780,16 +795,16 @@ __device__ __forceinline__ uint32_t compact_intersection(const CompactView &v,
         tree_a = tree_b; lo_a = lo_b; hi_a = hi_b;
         tree_b = tree; lo_b = lo; hi_b = hi;
     }
-    CompactTree a = v.trees[tree_a], b = v.trees[tree_b];
+    CompactTree a = v.trees[tree_a];
     uint32_t count = 0;
     for (uint32_t pos = lo_a; pos < hi_a; ++pos) {
-        if (!a.single_copy) {
+        if (a.previous != UINT64_MAX) {
             Id previous = v.previous[a.previous + pos];
             if (previous != none && previous >= lo_a)
                 continue;
         }
         Id taxon = v.leaves[a.leaves + pos];
-        count += compact_first(v, b, taxon, lo_b, hi_b) != none;
+        count += compact_contains(v, tree_b, taxon, lo_b, hi_b);
     }
     return count;
 }
@@ -876,7 +891,7 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
     const bool by_block = ids.size() < 8192;
     const unsigned blocks = static_cast<unsigned>(by_block ? ids.size() :
         (ids.size() + block_size - 1) / block_size);
-    log(cfg, std::string("CUDA compact I2: direct taxon-indexed occurrence vectors, ") +
+    log(cfg, std::string("CUDA compact I2: inline singleton positions, binary-searched duplicate rows, ") +
         (by_block ? "one block per split" : "one thread per split"));
     if (wide) {
         DeviceArray<U128> scores(ids.size());
@@ -1393,10 +1408,17 @@ bool cuda_triplet_matrix(const std::vector<Tree> &trees, size_t n, const Config 
         return false;
     if (n > UINT32_MAX)
         throw std::length_error("too many CUDA taxa");
-    output = Matrix(n);
+    // triplet_matrix normally passes an already allocated, zeroed Matrix(n).
+    // Reuse that packed buffer instead of transiently allocating a second
+    // O(n^2) matrix; direct callers may still pass an empty or reused matrix.
+    const size_t pairs = n * (n ? n - 1 : 0) / 2;
+    if (output.n != n || output.values.size() != pairs)
+        output = Matrix(n);
+    else
+        std::fill(output.values.begin(), output.values.end(), 0.0);
     if (n < 2 || trees.empty())
         return true;
-    size_t limit = similarity_budget(cfg), pairs = output.values.size();
+    size_t limit = similarity_budget(cfg);
     size_t tile = std::min(pairs, std::max(size_t(1), (limit / 3) / (2 * sizeof(U64))));
     // gpu_tile is the edge length of the pair output tile; zero selects budget.
     if (cfg.gpu_tile > 0)
