@@ -795,9 +795,10 @@ struct DeviceCompact {
                 packed_taxa};
     }
 };
-__device__ __forceinline__ bool compact_contains(const CompactView &v, Id tree,
-                                                   Id taxon, Id lo, Id hi) {
-    Id row = v.inverse[size_t(tree) * v.taxa + taxon];
+// Whether an inverse row (one position, or a duplicate row of sorted
+// positions) has a copy in [lo, hi).
+__device__ __forceinline__ bool compact_row_contains(const CompactView &v, Id row, Id lo,
+                                                     Id hi) {
     if (row == none)
         return false;
     if (!(row & duplicate_row_flag))
@@ -806,6 +807,10 @@ __device__ __forceinline__ bool compact_contains(const CompactView &v, Id tree,
     Id end = begin + 1 + v.positions[begin];
     Id found = index_lower_bound(v.positions, begin + 1, end, lo);
     return found < end && v.positions[found] < hi;
+}
+__device__ __forceinline__ bool compact_contains(const CompactView &v, Id tree,
+                                                   Id taxon, Id lo, Id hi) {
+    return compact_row_contains(v, v.inverse[size_t(tree) * v.taxa + taxon], lo, hi);
 }
 __device__ __forceinline__ uint32_t compact_intersection(const CompactView &v,
     Id tree_a, Id lo_a, Id hi_a, Id tree_b, Id lo_b, Id hi_b) {
@@ -827,27 +832,117 @@ __device__ __forceinline__ uint32_t compact_intersection(const CompactView &v,
     }
     return count;
 }
-template <bool Wide>
+// One pass over the species of [lo, hi) in `tree` (each species once, as in
+// compact_intersection) counts how many lie in each of two target sets. One
+// inverse row serves both targets when they are ranges of the same tree.
+__device__ __forceinline__ void compact_classify(const CompactView &v, Id tree, Id lo, Id hi,
+                                                 Id t0, Id lo0, Id hi0, Id t1, Id lo1, Id hi1,
+                                                 uint32_t &n0, uint32_t &n1) {
+    const CompactTree a = v.trees[tree];
+    const Id *inverse0 = v.inverse + size_t(t0) * v.taxa;
+    const Id *inverse1 = v.inverse + size_t(t1) * v.taxa;
+    for (uint32_t pos = lo; pos < hi; ++pos) {
+        if (a.previous != UINT64_MAX) {
+            Id previous = v.previous[a.previous + pos];
+            if (previous != none && previous >= lo)
+                continue;
+        }
+        const Id taxon = v.leaves[a.leaves + pos];
+        const Id row0 = inverse0[taxon];
+        const Id row1 = t1 == t0 ? row0 : inverse1[taxon];
+        n0 += compact_row_contains(v, row0, lo0, hi0);
+        n1 += compact_row_contains(v, row1, lo1, hi1);
+    }
+}
+// Which side a (split, partition) pair walks. Both sides give the same four
+// counts: walking the split's sides A, B classifies each species into the
+// partition's children X, Y; walking X, Y classifies into A, B. A side costs a
+// leaf read plus one inverse read per species when the other side's two sets
+// lie in one tree, two otherwise. Either walk reads no more species than the
+// four separate smaller-side intersections, min(|A|+|B|, |X|+|Y|) <=
+// min(|A|,|X|) + min(|A|,|Y|) + min(|B|,|X|) + min(|B|,|Y|).
+struct PairPlan {
+    Id h1_tree, h1_lo, h1_hi, h2_tree, h2_lo, h2_hi; // walked: h1 is the smaller half
+    Id t0_tree, t0_lo, t0_hi, t1_tree, t1_lo, t1_hi; // classified into
+};
+template <class Bip>
+__device__ __forceinline__ PairPlan plan_pair(const Bip &c, const Bip &p) {
+    const uint64_t c_size = uint64_t(c.left_hi - c.left_lo) + (c.right_hi - c.right_lo);
+    const uint64_t p_size = uint64_t(p.left_hi - p.left_lo) + (p.right_hi - p.right_lo);
+    const uint64_t walk_c = c_size * (p.left_tree == p.right_tree ? 2 : 3);
+    const uint64_t walk_p = p_size * (c.left_tree == c.right_tree ? 2 : 3);
+    const Bip &w = walk_c <= walk_p ? c : p, &t = walk_c <= walk_p ? p : c;
+    const bool swap = w.left_hi - w.left_lo > w.right_hi - w.right_lo;
+    PairPlan plan;
+    plan.h1_tree = swap ? w.right_tree : w.left_tree;
+    plan.h1_lo = swap ? w.right_lo : w.left_lo;
+    plan.h1_hi = swap ? w.right_hi : w.left_hi;
+    plan.h2_tree = swap ? w.left_tree : w.right_tree;
+    plan.h2_lo = swap ? w.left_lo : w.right_lo;
+    plan.h2_hi = swap ? w.left_hi : w.right_hi;
+    plan.t0_tree = t.left_tree;
+    plan.t0_lo = t.left_lo;
+    plan.t0_hi = t.left_hi;
+    plan.t1_tree = t.right_tree;
+    plan.t1_lo = t.right_lo;
+    plan.t1_hi = t.right_hi;
+    return plan;
+}
+// With walked halves H1, H2 and targets T0, T1 the doubled weight is
+// f(|H1∩T0|, |H2∩T1|) + f(|H1∩T1|, |H2∩T0|), f(a, b) = a*b*(a+b-2), whichever
+// side was walked (f is symmetric). H1 is walked first; when it meets neither
+// target the pair holds no triplet, and when it meets one target only one
+// intersection of H2 is still needed. S1 (Walk false) keeps the original
+// four smaller-side intersections.
+template <bool Wide, bool Walk>
 __device__ __forceinline__ typename Arithmetic<Wide>::Acc compact_part_value(
     const CompactView &view, CompactBip c, CompactPart part) {
     using Op = Arithmetic<Wide>;
-    CompactBip p = part.bip;
-    U64 a0 = compact_intersection(view, c.left_tree, c.left_lo, c.left_hi,
-                                  p.left_tree, p.left_lo, p.left_hi);
-    U64 b1 = compact_intersection(view, c.right_tree, c.right_lo, c.right_hi,
-                                  p.right_tree, p.right_lo, p.right_hi);
-    U64 a1 = compact_intersection(view, c.left_tree, c.left_lo, c.left_hi,
-                                  p.right_tree, p.right_lo, p.right_hi);
-    U64 b0 = compact_intersection(view, c.right_tree, c.right_lo, c.right_hi,
-                                  p.left_tree, p.left_lo, p.left_hi);
+    if (!Walk) {
+        CompactBip p = part.bip;
+        U64 a0 = compact_intersection(view, c.left_tree, c.left_lo, c.left_hi,
+                                      p.left_tree, p.left_lo, p.left_hi);
+        U64 b1 = compact_intersection(view, c.right_tree, c.right_lo, c.right_hi,
+                                      p.right_tree, p.right_lo, p.right_hi);
+        U64 a1 = compact_intersection(view, c.left_tree, c.left_lo, c.left_hi,
+                                      p.right_tree, p.right_lo, p.right_hi);
+        U64 b0 = compact_intersection(view, c.right_tree, c.right_lo, c.right_hi,
+                                      p.left_tree, p.left_lo, p.left_hi);
+        auto value = Op::zero();
+        if (a0 && b1)
+            value = Op::add(value, Op::triple(a0, b1, a0 + b1 - 2));
+        if (a1 && b0)
+            value = Op::add(value, Op::triple(a1, b0, a1 + b0 - 2));
+        return Op::scale(value, part.frequency);
+    }
+    const PairPlan q = plan_pair(c, part.bip);
+    uint32_t u0 = 0, u1 = 0;
+    compact_classify(view, q.h1_tree, q.h1_lo, q.h1_hi, q.t0_tree, q.t0_lo, q.t0_hi,
+                     q.t1_tree, q.t1_lo, q.t1_hi, u0, u1);
     auto value = Op::zero();
-    if (a0 && b1)
-        value = Op::add(value, Op::triple(a0, b1, a0 + b1 - 2));
-    if (a1 && b0)
-        value = Op::add(value, Op::triple(a1, b0, a1 + b0 - 2));
+    if (!u0 && !u1)
+        return value;
+    U64 w0 = 0, w1 = 0;
+    if (!u0)
+        w0 = compact_intersection(view, q.h2_tree, q.h2_lo, q.h2_hi, q.t0_tree, q.t0_lo,
+                                  q.t0_hi);
+    else if (!u1)
+        w1 = compact_intersection(view, q.h2_tree, q.h2_lo, q.h2_hi, q.t1_tree, q.t1_lo,
+                                  q.t1_hi);
+    else {
+        uint32_t n0 = 0, n1 = 0;
+        compact_classify(view, q.h2_tree, q.h2_lo, q.h2_hi, q.t0_tree, q.t0_lo, q.t0_hi,
+                         q.t1_tree, q.t1_lo, q.t1_hi, n0, n1);
+        w0 = n0;
+        w1 = n1;
+    }
+    if (u0 && w1)
+        value = Op::add(value, Op::triple(u0, w1, u0 + w1 - 2));
+    if (u1 && w0)
+        value = Op::add(value, Op::triple(u1, w0, u1 + w0 - 2));
     return Op::scale(value, part.frequency);
 }
-template <bool Wide>
+template <bool Wide, bool Walk>
 __global__ void compact_weight_kernel(CompactView view, const CompactBip *candidates,
                                       size_t candidate_count, const CompactPart *parts,
                                       size_t part_count, typename Arithmetic<Wide>::Acc *output) {
@@ -858,12 +953,12 @@ __global__ void compact_weight_kernel(CompactView view, const CompactBip *candid
     CompactBip c = candidates[candidate_id];
     auto sum = Op::zero();
     for (size_t i = 0; i < part_count; ++i)
-        sum = Op::add(sum, compact_part_value<Wide>(view, c, parts[i]));
+        sum = Op::add(sum, compact_part_value<Wide, Walk>(view, c, parts[i]));
     output[candidate_id] = sum;
 }
 // With few candidate splits, distribute the observation partitions across a
 // block. The same compact inverse-vector lookup is used by both work layouts.
-template <bool Wide>
+template <bool Wide, bool Walk>
 __global__ void compact_weight_block_kernel(CompactView view, const CompactBip *candidates,
     size_t candidate_count, const CompactPart *parts, size_t part_count,
     typename Arithmetic<Wide>::Acc *output) {
@@ -876,7 +971,7 @@ __global__ void compact_weight_block_kernel(CompactView view, const CompactBip *
     CompactBip c = candidates[candidate_id];
     Acc sum = Op::zero();
     for (size_t i = threadIdx.x; i < part_count; i += blockDim.x)
-        sum = Op::add(sum, compact_part_value<Wide>(view, c, parts[i]));
+        sum = Op::add(sum, compact_part_value<Wide, Walk>(view, c, parts[i]));
     sums[threadIdx.x] = sum;
     __syncthreads();
     for (unsigned stride = blockDim.x / 2; stride; stride >>= 1) {
@@ -916,19 +1011,54 @@ __device__ __forceinline__ U64 flat_intersection(const FlatView &v, Id tree_a, I
     }
     return count;
 }
-// Twice the triplet weight of one observed partition. A zero count makes its
-// product zero, so the unsigned a + b - 2 never matters when it wraps.
+// One pass over [lo, hi) of `tree` counting the species in two target ranges.
+__device__ __forceinline__ void flat_classify(const FlatView &v, Id tree, Id lo, Id hi,
+                                              Id t0, Id lo0, Id hi0, Id t1, Id lo1, Id hi1,
+                                              uint32_t &n0, uint32_t &n1) {
+    const Id *order = v.order + size_t(tree) * v.taxa;
+    const Id *inverse0 = v.inverse + size_t(t0) * v.taxa;
+    // Unsigned at - lo < hi - lo tests lo <= at < hi; none (absent) fails it.
+    const Id size0 = hi0 - lo0, size1 = hi1 - lo1;
+    if (t0 == t1) {
+        for (Id pos = lo; pos < hi; ++pos) {
+            const Id at = inverse0[order[pos]];
+            n0 += at - lo0 < size0;
+            n1 += at - lo1 < size1;
+        }
+    } else {
+        const Id *inverse1 = v.inverse + size_t(t1) * v.taxa;
+        for (Id pos = lo; pos < hi; ++pos) {
+            const Id taxon = order[pos];
+            n0 += inverse0[taxon] - lo0 < size0;
+            n1 += inverse1[taxon] - lo1 < size1;
+        }
+    }
+}
+// Twice the triplet weight of one observed partition, by the walk of
+// compact_part_value. A zero count makes its product zero, so the unsigned
+// a + b - 2 never matters when it wraps.
 __device__ __forceinline__ U64 flat_part_value(const FlatView &v, const FlatBip &c,
                                                const FlatBip &p) {
-    const U64 a0 = flat_intersection(v, c.left_tree, c.left_lo, c.left_hi, p.left_tree,
-                                     p.left_lo, p.left_hi);
-    const U64 b1 = flat_intersection(v, c.right_tree, c.right_lo, c.right_hi, p.right_tree,
-                                     p.right_lo, p.right_hi);
-    const U64 a1 = flat_intersection(v, c.left_tree, c.left_lo, c.left_hi, p.right_tree,
-                                     p.right_lo, p.right_hi);
-    const U64 b0 = flat_intersection(v, c.right_tree, c.right_lo, c.right_hi, p.left_tree,
-                                     p.left_lo, p.left_hi);
-    return (a0 * b1 * (a0 + b1 - 2) + a1 * b0 * (a1 + b0 - 2)) * U64(p.frequency);
+    const PairPlan q = plan_pair(c, p);
+    uint32_t u0 = 0, u1 = 0;
+    flat_classify(v, q.h1_tree, q.h1_lo, q.h1_hi, q.t0_tree, q.t0_lo, q.t0_hi, q.t1_tree,
+                  q.t1_lo, q.t1_hi, u0, u1);
+    if (!u0 && !u1)
+        return 0;
+    U64 w0 = 0, w1 = 0;
+    if (!u0)
+        w0 = flat_intersection(v, q.h2_tree, q.h2_lo, q.h2_hi, q.t0_tree, q.t0_lo, q.t0_hi);
+    else if (!u1)
+        w1 = flat_intersection(v, q.h2_tree, q.h2_lo, q.h2_hi, q.t1_tree, q.t1_lo, q.t1_hi);
+    else {
+        uint32_t n0 = 0, n1 = 0;
+        flat_classify(v, q.h2_tree, q.h2_lo, q.h2_hi, q.t0_tree, q.t0_lo, q.t0_hi, q.t1_tree,
+                      q.t1_lo, q.t1_hi, n0, n1);
+        w0 = n0;
+        w1 = n1;
+    }
+    const U64 a = u0, b = u1;
+    return (a * w1 * (a + w1 - 2) + b * w0 * (b + w0 - 2)) * U64(p.frequency);
 }
 __global__ void flat_weight_kernel(FlatView view, const FlatBip *__restrict__ candidates,
                                    size_t candidate_count, const FlatBip *__restrict__ parts,
@@ -964,7 +1094,19 @@ __global__ void flat_weight_block_kernel(FlatView view, const FlatBip *__restric
     if (!threadIdx.x)
         output[candidate_id] = sums[0];
 }
-// S2's overflow test for the compact paths. A binary partition whose children
+template <bool Wide, bool Walk>
+void launch_compact(const DeviceCompact &device, bool by_block, unsigned blocks, size_t count,
+                    size_t part_count, typename Arithmetic<Wide>::Acc *scores) {
+    if (by_block)
+        compact_weight_block_kernel<Wide, Walk><<<blocks, block_size>>>(
+            device.view(), device.candidates.data(), count, device.parts.data(), part_count,
+            scores);
+    else
+        compact_weight_kernel<Wide, Walk><<<blocks, block_size>>>(
+            device.view(), device.candidates.data(), count, device.parts.data(), part_count,
+            scores);
+}
+// The S2/S3 overflow test for the compact paths. A binary partition whose children
 // hold x and y leaves resolves x*y*(x+y-2)/2 triplets, and no split draws more
 // from it: f(p,q) = p*q*(p+q-2) is increasing and superadditive on the
 // integers, so f(a0,b1) + f(b0,a1) <= f(a0+b0, a1+b1) <= f(x,y). The sum over
@@ -1015,6 +1157,71 @@ bool flat_single_copy_weights(PackedCompact &packed, bool wide, const Config &cf
     for (const auto &p : packed.parts)
         parts.push_back(flat(p.bip, p.frequency));
     std::vector<CompactPart>().swap(packed.parts);
+    // Sets are interned once, so the two sides of a split or partition often
+    // point to different trees, and a walk then reads two inverse rows per
+    // species. When one side's species fill a contiguous range of the other
+    // side's tree (single-copy rows: span equals size), that range is the
+    // same set and the side moves there. No set changes.
+    auto relocate = [&](Id from, Id lo, Id hi, Id to, Id &new_lo, Id &new_hi) {
+        const Id *row = order.data() + size_t(from) * taxa;
+        const Id *inverse = packed.inverse.data() + size_t(to) * taxa;
+        Id low = none, high = 0;
+        for (Id pos = lo; pos < hi; ++pos) {
+            const Id at = inverse[row[pos]];
+            if (at == none)
+                return false;
+            low = std::min(low, at);
+            high = std::max(high, at);
+            if (high - low >= hi - lo)
+                return false;
+        }
+        new_lo = low;
+        new_hi = high + 1;
+        return true;
+    };
+    auto unify = [&](FlatBip &b) {
+        if (b.left_tree == b.right_tree)
+            return 0;
+        const bool left_first = b.left_hi - b.left_lo <= b.right_hi - b.right_lo;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const bool move_left = left_first == (attempt == 0);
+            Id lo, hi;
+            if (move_left && relocate(b.left_tree, b.left_lo, b.left_hi, b.right_tree, lo, hi)) {
+                b.left_tree = b.right_tree;
+                b.left_lo = lo;
+                b.left_hi = hi;
+                return 1;
+            }
+            if (!move_left && relocate(b.right_tree, b.right_lo, b.right_hi, b.left_tree, lo, hi)) {
+                b.right_tree = b.left_tree;
+                b.right_lo = lo;
+                b.right_hi = hi;
+                return 1;
+            }
+        }
+        return 0;
+    };
+    const auto unify_start = std::chrono::steady_clock::now();
+    std::atomic<size_t> unified{0};
+    const size_t chunk = 4096, total = candidates.size() + parts.size();
+    parallel_for((total + chunk - 1) / chunk, cfg.threads, [&](size_t k) {
+        size_t moved = 0;
+        for (size_t i = k * chunk; i < std::min(total, (k + 1) * chunk); ++i)
+            moved += unify(i < candidates.size() ? candidates[i] : parts[i - candidates.size()]);
+        unified += moved;
+    });
+    size_t split_trees = 0;
+    for (const auto &b : candidates)
+        split_trees += b.left_tree != b.right_tree;
+    for (const auto &b : parts)
+        split_trees += b.left_tree != b.right_tree;
+    log(cfg, "CUDA flat single-copy I2: " + std::to_string(unified.load()) +
+                 " sides moved into their sibling's tree, " + std::to_string(split_trees) +
+                 " of " + std::to_string(total) + " still across two trees (" +
+                 std::to_string(std::chrono::duration<double>(
+                                    std::chrono::steady_clock::now() - unify_start)
+                                    .count()) +
+                 " s)");
     DeviceArray<Id> device_order, device_inverse;
     DeviceArray<FlatBip> device_candidates, device_parts;
     device_order.upload(order);
@@ -1045,11 +1252,12 @@ bool flat_single_copy_weights(PackedCompact &packed, bool wide, const Config &cf
 }
 std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
     const Observations &obs, const std::vector<Id> &ids, const Config &cfg) {
-    // S2 (mode 2) shares identical trees, drops partitions that cannot hold
-    // a triplet and, for single-copy forests, uses the flat layout. All three
-    // leave every weight exactly as it was.
-    const bool s2 = cfg.mode == 2;
-    PackedCompact packed(space.taxa, s2);
+    // S2 and S3 (modes 2 and 3) share identical trees, drop partitions that
+    // cannot hold a triplet, choose 64-bit sums by the tight per-partition
+    // bound and, for single-copy forests, use the flat layout. All four leave
+    // every weight exactly as it was; S1 keeps the original compact path.
+    const bool s2_s3 = cfg.mode == 2 || cfg.mode == 3;
+    PackedCompact packed(space.taxa, s2_s3);
     packed.candidates.reserve(ids.size());
     packed.parts.reserve(obs.partitions.size());
     for (Id id : ids) {
@@ -1060,16 +1268,16 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
         const CompactBip bip =
             packed.bip(obs.sets, obs.child_sets[p.offset], obs.child_sets[p.offset + 1]);
         // Two children of at most one leaf each (a cherry) hold no triplet.
-        if (s2 && bip.left_hi - bip.left_lo < 2 && bip.right_hi - bip.right_lo < 2)
+        if (s2_s3 && bip.left_hi - bip.left_lo < 2 && bip.right_hi - bip.right_lo < 2)
             continue;
         packed.parts.push_back({bip, p.frequency});
     }
     const bool wide = cfg.score_type == "int128" || cfg.score_type == "i128" ||
                       cfg.score_type == "exact" ||
-                      (s2 ? !compact_fits_64(packed.parts)
+                      (s2_s3 ? !compact_fits_64(packed.parts)
                           : maximum_two_score(obs, space.taxa) > Score(LLONG_MAX));
     std::vector<Score> result(ids.size());
-    if (s2 && flat_single_copy_weights(packed, wide, cfg, result)) {
+    if (s2_s3 && flat_single_copy_weights(packed, wide, cfg, result)) {
         for (auto &score : result) {
             if (score & 1)
                 throw std::runtime_error("nonintegral doubled flat CUDA triplet weight");
@@ -1085,17 +1293,16 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
     const unsigned blocks = static_cast<unsigned>(by_block ? ids.size() :
         (ids.size() + block_size - 1) / block_size);
     log(cfg, std::string("CUDA compact I2: inline singleton positions, binary-searched duplicate rows, ") +
-        (by_block ? "one block per split" : "one thread per split"));
+        (by_block ? "one block per split" : "one thread per split") +
+        (wide ? ", 128-bit sums" : ", 64-bit sums"));
     if (wide) {
         DeviceArray<U128> scores(ids.size());
-        if (by_block)
-            compact_weight_block_kernel<true><<<blocks, block_size>>>(device.view(),
-                device.candidates.data(), ids.size(), device.parts.data(), packed.parts.size(),
-                scores.data());
+        if (s2_s3)
+            launch_compact<true, true>(device, by_block, blocks, ids.size(), packed.parts.size(),
+                                       scores.data());
         else
-            compact_weight_kernel<true><<<blocks, block_size>>>(device.view(),
-                device.candidates.data(), ids.size(), device.parts.data(), packed.parts.size(),
-                scores.data());
+            launch_compact<true, false>(device, by_block, blocks, ids.size(),
+                                        packed.parts.size(), scores.data());
         check(cudaGetLastError(), "launch compact I2 exact 128-bit weights");
         std::vector<U128> host(ids.size());
         scores.download(host.data(), host.size());
@@ -1103,14 +1310,12 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
             result[i] = (Score(host[i].hi) << 64) | host[i].lo;
     } else {
         DeviceArray<U64> scores(ids.size());
-        if (by_block)
-            compact_weight_block_kernel<false><<<blocks, block_size>>>(device.view(),
-                device.candidates.data(), ids.size(), device.parts.data(), packed.parts.size(),
-                scores.data());
+        if (s2_s3)
+            launch_compact<false, true>(device, by_block, blocks, ids.size(),
+                                        packed.parts.size(), scores.data());
         else
-            compact_weight_kernel<false><<<blocks, block_size>>>(device.view(),
-                device.candidates.data(), ids.size(), device.parts.data(), packed.parts.size(),
-                scores.data());
+            launch_compact<false, false>(device, by_block, blocks, ids.size(),
+                                         packed.parts.size(), scores.data());
         check(cudaGetLastError(), "launch compact I2 exact 64-bit weights");
         std::vector<U64> host(ids.size());
         scores.download(host.data(), host.size());
