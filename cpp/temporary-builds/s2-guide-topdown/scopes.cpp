@@ -190,13 +190,18 @@ Counts guide_scopes(Plan &plan, const GuideIndex &guide, std::vector<Tree> &disc
     }
     return counts;
 }
-Counts top_down_scopes(Plan &plan, std::vector<Tree> &disco,
-                       const std::vector<Id> &rows, size_t n) {
+// nearest(x, present, held) is the nearest present species of x in the order
+// of the completion (none when nothing is present); present[a] != 0 marks the
+// present species and held lists them.
+template <class Nearest>
+Counts top_down_scopes(Plan &plan, std::vector<Tree> &disco, size_t n, const Nearest &nearest) {
     Counts counts;
-    if (rows.size() != n*n) throw std::invalid_argument("top-down scopes require ranked anchors");
     struct Pending { Id component; Bits inherited; };
     std::vector<Pending> pending{{plan.top, {}}};
-    std::vector<Id> anchor_origin(n, none); // one per family worker, reused across components
+    // One per family worker, reused across components and reset through held:
+    // the original anchor of every present species, and its presence flag.
+    std::vector<Id> anchor_origin(n, none), held;
+    std::vector<uint8_t> present(n, 0);
     while (!pending.empty()) {
         auto item = std::move(pending.back()); pending.pop_back();
         const auto &c = plan.components[item.component];
@@ -211,17 +216,19 @@ Counts top_down_scopes(Plan &plan, std::vector<Tree> &disco,
                 counts.baseline += cardinality(set_difference(c.baseline, c.observed));
             set_missing(c, inserted, disco);
         }
-        std::fill(anchor_origin.begin(), anchor_origin.end(), none);
-        for (Id x : members(c.observed)) anchor_origin[x] = x;
+        for (Id x : held) { anchor_origin[x] = none; present[x] = 0; }
+        held.clear();
+        for (Id x : members(c.observed)) { anchor_origin[x] = x; present[x] = 1; held.push_back(x); }
         // Exactly mirrors ascending-ID nearest-anchor completion. An inserted
         // leaf follows its anchor's original lineage, including anchor chains.
         const auto inserted_species = members(inserted);
         for (Id x : inserted_species) {
-            for (size_t rank = 0; rank < n; ++rank) {
-                const Id a = rows[size_t(x)*n + rank];
-                if (anchor_origin[a] != none) { anchor_origin[x] = anchor_origin[a]; break; }
-            }
-            if (anchor_origin[x] == none) throw std::runtime_error("empty scope component");
+            const Id a = nearest(x, present.data(), held);
+            if (a == none || anchor_origin[a] == none)
+                throw std::runtime_error("empty scope component");
+            anchor_origin[x] = anchor_origin[a];
+            present[x] = 1;
+            held.push_back(x);
         }
         for (Id child : c.children) {
             const auto &d = plan.components[child];
@@ -236,11 +243,10 @@ Counts top_down_scopes(Plan &plan, std::vector<Tree> &disco,
     }
     return counts;
 }
-} // namespace
 
-void adjust_scopes(const std::vector<Tree> &genes, std::vector<Tree> &disco, const Tree &guide,
-                   const std::vector<Id> &rows, size_t n, const Config &cfg, Kind kind,
-                   size_t minimum) {
+template <class Nearest>
+void adjust_with(const std::vector<Tree> &genes, std::vector<Tree> &disco, const Tree &guide,
+                 size_t n, const Config &cfg, Kind kind, size_t minimum, const Nearest &nearest) {
     if (!minimum) throw std::invalid_argument("invalid minimum component size");
     std::unique_ptr<GuideIndex> index;
     if (kind == Kind::GUIDE_BOUNDED) index = std::make_unique<GuideIndex>(guide,n);
@@ -264,7 +270,7 @@ void adjust_scopes(const std::vector<Tree> &genes, std::vector<Tree> &disco, con
         parallel_for(count,cfg.threads,[&](size_t i) {
             results[i] = kind == Kind::GUIDE_BOUNDED
                 ? guide_scopes(plans[i],*index,disco)
-                : top_down_scopes(plans[i],disco,rows,n);
+                : top_down_scopes(plans[i],disco,n,nearest);
         });
         for (const auto &result : results) total.add(result);
     }
@@ -277,6 +283,33 @@ void adjust_scopes(const std::vector<Tree> &genes, std::vector<Tree> &disco, con
             << total.top << " top insertions; " << total.inserted
             << " retained-component insertions; at most " << wave << " live family plans";
     log(cfg,message.str());
+}
+} // namespace
+
+void adjust_scopes(const std::vector<Tree> &genes, std::vector<Tree> &disco, const Tree &guide,
+                   const std::vector<Id> &rows, size_t n, const Config &cfg, Kind kind,
+                   size_t minimum) {
+    if (kind == Kind::TOP_DOWN && rows.size() != n*n)
+        throw std::invalid_argument("top-down scopes require ranked anchors");
+    adjust_with(genes,disco,guide,n,cfg,kind,minimum,
+                [&rows,n](Id x, const uint8_t *present, const std::vector<Id> &) {
+                    for (size_t rank = 0; rank < n; ++rank) {
+                        const Id a = rows[size_t(x)*n + rank];
+                        if (present[a]) return a;
+                    }
+                    return none;
+                });
+}
+
+void adjust_scopes(const std::vector<Tree> &genes, std::vector<Tree> &disco, const Tree &guide,
+                   const NearestLists &lists, const SimilarityMatrix &matrix, size_t n,
+                   const Config &cfg, Kind kind, size_t minimum) {
+    if (kind == Kind::TOP_DOWN && (matrix.n != n || lists.n != n))
+        throw std::invalid_argument("top-down scopes require the similarity matrix");
+    adjust_with(genes,disco,guide,n,cfg,kind,minimum,
+                [&](Id x, const uint8_t *present, const std::vector<Id> &held) {
+                    return nearest_present(lists,matrix,x,present,held);
+                });
 }
 
 void add_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
@@ -299,10 +332,40 @@ void add_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
         log(cfg,"No DISCO component has four leaves; completion/UPGMA skipped");
         return;
     }
-    auto matrix = triplet_matrix(disco.trees,n,cfg);
-    auto rows = sorted_rows(matrix,cfg); // top-down routing needs even filtered ancestors
-    auto guide = upgma(std::move(matrix),cfg);
-    adjust_scopes(genes,disco.trees,guide,rows,n,cfg,kind);
+    // Production S2's similarity: one packed half matrix and the nearest-species
+    // lists of its completion, no n x n rank table. The anchors are those of
+    // sorted_rows (top-down routing reads them even for filtered ancestors).
+    auto matrix = similarity_matrix(disco.trees,n,cfg);
+    log(cfg,sim_stats.summary());
+    const size_t width = completion_list_width();
+    CompletionStats completion;
+    std::vector<std::vector<Id>> anchors;
+    Tree guide;
+    if (kind == Kind::TOP_DOWN) {
+        NearestLists lists = nearest_lists(matrix,cfg,width);
+        adjust_scopes(genes,disco.trees,guide,lists,matrix,n,cfg,kind);
+        anchors = completion_anchors(disco.trees,matrix,lists,true,cfg,&completion);
+        lists = NearestLists();
+        guide = upgma(std::move(matrix),cfg);
+    } else {
+        // The guide bounds the scopes, which the completion then reads from
+        // the matrix that UPGMA consumes: UPGMA takes a copy (no more than
+        // the matrix and rank table of before).
+        guide = upgma(SimilarityMatrix(matrix),cfg);
+        adjust_scopes(genes,disco.trees,guide,NearestLists(),matrix,n,cfg,kind);
+        anchors = completion_anchors(disco.trees,matrix,true,cfg,&completion,width);
+        matrix = SimilarityMatrix();
+    }
+    if (completion.trees) {
+        std::ostringstream line;
+        line << "Completion anchors: the " << completion.list_width << " nearest species of " << n
+             << " species (no n x n rank table); " << completion.insertions << " insertions into "
+             << completion.trees << " components: " << completion.list_hits
+             << " anchors from the lists, " << completion.searches
+             << " by a search over the component's species (" << completion.search_reads
+             << " similarities read)";
+        log(cfg,line.str());
+    }
     std::ofstream dump;
     if (!cfg.dump_completed.empty()) {
         dump.open(cfg.dump_completed);
@@ -320,7 +383,8 @@ void add_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
             excluded += n-t.leaves.size()-missing;
         }
         parallel_for(count,cfg.threads,[&](size_t i) {
-            complete_tree(disco.trees[from+i],rows,n,true);
+            complete_tree_anchored(disco.trees[from+i],anchors[from+i],n,true);
+            std::vector<Id>().swap(anchors[from+i]);
         });
         for (size_t i = 0; i < count; ++i) {
             auto &t = disco.trees[from+i];

@@ -375,6 +375,26 @@ std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &,
                                                 const Config &, CompletionStats * = nullptr,
                                                 size_t width = 64);
 void complete_tree_anchored(Tree &, const std::vector<Id> &anchors, size_t, bool scoped);
+// The parts of completion_anchors for callers that choose anchors outside a
+// tree (S2's top-down scope experiment): the `width` nearest species of every
+// species, in the order of sorted_rows, and the nearest species of x among
+// the present ones (present[a] != 0; `held` lists them), which is the first
+// present entry of x's list or else found by a search over `held`. none when
+// nothing is present.
+struct NearestLists {
+    size_t n = 0, width = 0;
+    std::vector<Id> ids; // n * width
+};
+NearestLists nearest_lists(const SimilarityMatrix &, const Config &, size_t width = 64);
+Id nearest_present(const NearestLists &, const SimilarityMatrix &, Id x, const uint8_t *present,
+                   const std::vector<Id> &held, bool *searched = nullptr,
+                   uint64_t *reads = nullptr);
+std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &,
+                                                const SimilarityMatrix &, const NearestLists &,
+                                                bool scoped, const Config &,
+                                                CompletionStats * = nullptr);
+// The list width of S2's completion (STELAR_COMPLETION_LIST_WIDTH, default 64).
+size_t completion_list_width();
 // The merges of upgma(Matrix) on S2's matrix, with the rows walked in
 // increasing species id and the passes over long rows shared by a team.
 Tree upgma(SimilarityMatrix, const Config &);

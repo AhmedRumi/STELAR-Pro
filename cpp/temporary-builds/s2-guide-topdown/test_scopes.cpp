@@ -144,7 +144,37 @@ void reference(const std::string &input,const std::string &output,int threads) {
         CandidateSpace c(r.size());
         add_candidates(c,genes,r,cfg,kind);
         out<<"Q "<<c.sets.records.size()<<" "<<c.splits.size()<<"\n";
+        // add_candidates (production S2's half matrix) against these n x n stages.
+        CandidateSpace expected(r.size());
+        for(const auto &t:trees) if(t.leaves.size()>=3) expected.add_tree(t,false);
+        expected.add_tree(guide,false);
+        require(c.sets.records.size()==expected.sets.records.size() &&
+                c.splits.size()==expected.splits.size(),"half-matrix candidates");
     }
+    // The half-matrix stages one by one, with lists short enough to search.
+    const auto sim=similarity_matrix(base.trees,r.size(),cfg,false);
+    require(sim.values.size()==m.values.size() &&
+            std::equal(m.values.begin(),m.values.end(),sim.values.begin()),
+            "half matrix equals triplet_matrix");
+    require(newick(upgma(SimilarityMatrix(sim),cfg),r)==newick(guide,r),"half-matrix UPGMA");
+    for(size_t width:{size_t(1),size_t(3),completion_list_width()}) {
+        const auto lists=nearest_lists(sim,cfg,width);
+        for(Kind kind:{Kind::GUIDE_BOUNDED,Kind::TOP_DOWN}) {
+            auto expected=base.trees,actual=base.trees;
+            adjust_scopes(genes,expected,guide,nearest,r.size(),cfg,kind);
+            adjust_scopes(genes,actual,guide,lists,sim,r.size(),cfg,kind);
+            auto anchors=completion_anchors(actual,sim,lists,true,cfg);
+            for(size_t i=0;i<expected.size();++i) {
+                require(members(expected[i].missing)==members(actual[i].missing),
+                        "scope masks of the half-matrix path");
+                complete_tree(expected[i],nearest,r.size(),true);
+                complete_tree_anchored(actual[i],anchors[i],r.size(),true);
+                require(newick(expected[i],r)==newick(actual[i],r),
+                        "completions of the half-matrix path");
+            }
+        }
+    }
+    std::cerr<<"Half-matrix scopes, completions, UPGMA and candidates equal the rank-table path\n";
 }
 }
 int main(int argc,char **argv) {

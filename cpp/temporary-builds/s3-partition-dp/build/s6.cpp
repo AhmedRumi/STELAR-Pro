@@ -1,6 +1,7 @@
-// Generated temporary overlay of s6.cpp SHA256 4b16c5dd50704032d577d0f7142547b9f82965f57f3c7d4f730247a8c21bef1b
+// Generated temporary overlay of s6.cpp SHA256 c8b9e563200e0ed7861ca0b8991b37414865cee986b6fbc0849b5a484d7db0ee
 #include "stelar/core.hpp"
 #include "stelar/sparse_placement.hpp"
+#include "stelar/dense_placement.hpp"
 
 #include <array>
 #include <climits>
@@ -394,6 +395,217 @@ template <class Count> class ColourState final : public ColourStateBase {
     }
 };
 
+// One colour state for the whole NNI scan, with all workers inside every
+// evaluation: nodes are scored one after another in postorder, so that each
+// colouring is an increment of the previous one. The memberships of the
+// recoloured species are first sorted into buckets of observed partitions,
+// then each bucket is updated by one worker without atomics: a partition's
+// triplet terms are removed with its old counts, its counts move, and its
+// terms are added back once every count has moved. Each step is exact integer
+// arithmetic, so the totals equal ColourState's under any schedule.
+//
+// The three groups may take any assignment of the three colours. The
+// assignment that recolours the fewest species is used and the totals are
+// read through it: with colour x the outgroup, totals[2 - x] is the score.
+template <class Count> class SharedColourState final : public ColourStateBase {
+    struct Unit {
+        Id taxon;
+        uint64_t begin, end;
+    };
+    // A membership to move: child | (before + 1) << 32 | (after + 1) << 40.
+    using Item = uint64_t;
+    struct Bucket {
+        std::vector<Id> touched;
+        GroupScores sum{{0, 0, 0}};
+    };
+    const ColourIndex &index;
+    const uint64_t serial_work;
+    const size_t team;
+    std::vector<Count> counts;
+    std::vector<int8_t> colours, desired;
+    std::vector<uint32_t> marks;
+    std::vector<Unit> units;
+    std::vector<Id> changed;
+    std::vector<std::vector<std::vector<Item>>> scatter; // [worker][bucket]
+    std::vector<Bucket> buckets;
+    // Buckets are child ranges that start at partition boundaries, so that
+    // a partition and all its children belong to one bucket.
+    std::vector<Id> bounds;
+    GroupScores totals{{0, 0, 0}};
+    uint32_t epoch = 0;
+
+    void add_part(Id part, int sign, GroupScores &out) const {
+        SignedScore sa = 0, sb = 0, sc = 0;
+        for (Id child = index.parts[part]; child < index.parts[part + 1]; ++child) {
+            sa += counts[3ULL * child];
+            sb += counts[3ULL * child + 1];
+            sc += counts[3ULL * child + 2];
+        }
+        const SignedScore factor = SignedScore(sign) * index.frequency[part];
+        for (Id child = index.parts[part]; child < index.parts[part + 1]; ++child) {
+            SignedScore a = counts[3ULL * child], b = counts[3ULL * child + 1];
+            SignedScore c = counts[3ULL * child + 2];
+            out[0] += factor * a * b * (sc - c);
+            out[1] += factor * a * c * (sb - b);
+            out[2] += factor * b * c * (sa - a);
+        }
+    }
+
+    // Marks and removes the partitions of the items first touched now, then
+    // moves their counts. Called for one bucket by one worker at a time.
+    void process(Bucket &bucket, const std::vector<Item> *const *lists, size_t count) {
+        for (size_t l = 0; l < count; ++l)
+            for (const Item item : *lists[l]) {
+                const Id part = index.part_of_child[Id(item)];
+                if (marks[part] != epoch) {
+                    marks[part] = epoch;
+                    bucket.touched.push_back(part);
+                    add_part(part, -1, bucket.sum);
+                }
+            }
+        for (size_t l = 0; l < count; ++l)
+            for (const Item item : *lists[l]) {
+                Count *base = &counts[3ULL * Id(item)];
+                const int before = int((item >> 32) & 0xff) - 1, after = int(item >> 40) - 1;
+                if (before >= 0)
+                    --base[before];
+                if (after >= 0)
+                    ++base[after];
+            }
+    }
+
+    void update() {
+        if (++epoch == 0) {
+            std::fill(marks.begin(), marks.end(), 0);
+            epoch = 1;
+        }
+        changed.clear();
+        units.clear();
+        constexpr uint64_t unit_size = 4096;
+        uint64_t work = 0;
+        for (Id taxon = 0; taxon < index.taxa; ++taxon) {
+            if (desired[taxon] == colours[taxon])
+                continue;
+            changed.push_back(taxon);
+            for (uint64_t at = index.offsets[taxon]; at < index.offsets[taxon + 1]; at += unit_size)
+                units.push_back({taxon, at, std::min(at + unit_size, index.offsets[taxon + 1])});
+            work += index.offsets[taxon + 1] - index.offsets[taxon];
+        }
+        if (changed.empty())
+            return;
+        const bool split = work >= serial_work && team > 1;
+        const size_t workers = split ? team : 1, bucket_count = split ? 4 * team : 1;
+        for (size_t b = 0; b < bucket_count; ++b) {
+            buckets[b].touched.clear();
+            buckets[b].sum = {{0, 0, 0}};
+        }
+        // Bounded rounds: a partition touched in an earlier round is already
+        // removed, so later rounds only move its counts.
+        constexpr uint64_t round_work = uint64_t(1) << 22;
+        for (size_t first = 0; first < units.size();) {
+            size_t last = first;
+            for (uint64_t taken = 0; last < units.size() && (last == first || taken < round_work); ++last)
+                taken += units[last].end - units[last].begin;
+            std::atomic<size_t> next{first};
+            auto spread = [&](size_t w) {
+                for (auto &list : scatter[w])
+                    list.clear();
+                for (size_t i; (i = next++) < last;) {
+                    const Unit &unit = units[i];
+                    const Item tag = Item(colours[unit.taxon] + 1) << 32 |
+                                     Item(desired[unit.taxon] + 1) << 40;
+                    auto &lists = scatter[w];
+                    for (uint64_t at = unit.begin; at < unit.end; ++at) {
+                        const Id child = index.memberships[at];
+                        const size_t b = bucket_count == 1 ? 0 :
+                            size_t(std::upper_bound(bounds.begin() + 1, bounds.end(), child) -
+                                   bounds.begin() - 1);
+                        lists[b].push_back(tag | child);
+                    }
+                }
+            };
+            std::vector<const std::vector<Item> *> lists(workers);
+            if (split) {
+                parallel_for(workers, int(workers), spread);
+                std::atomic<size_t> bucket{0};
+                parallel_for(workers, int(workers), [&](size_t) {
+                    std::vector<const std::vector<Item> *> mine(workers);
+                    for (size_t b; (b = bucket++) < bucket_count;) {
+                        for (size_t w = 0; w < workers; ++w)
+                            mine[w] = &scatter[w][b];
+                        process(buckets[b], mine.data(), workers);
+                    }
+                });
+            } else {
+                spread(0);
+                lists[0] = &scatter[0][0];
+                process(buckets[0], lists.data(), 1);
+            }
+            first = last;
+        }
+        auto restore = [&](size_t b) {
+            for (Id part : buckets[b].touched)
+                add_part(part, 1, buckets[b].sum);
+        };
+        if (split)
+            parallel_for(bucket_count, int(workers), restore);
+        else
+            restore(0);
+        for (Id taxon : changed)
+            colours[taxon] = desired[taxon];
+        for (size_t b = 0; b < bucket_count; ++b)
+            for (int k = 0; k < 3; ++k)
+                totals[k] += buckets[b].sum[k];
+    }
+
+  public:
+    // Evaluations with fewer memberships to update than serial_work stay on
+    // the calling thread.
+    SharedColourState(const ColourIndex &ix, int worker_count,
+                      uint64_t serial = uint64_t(1) << 15)
+        : index(ix), serial_work(serial), team(size_t(std::max(1, worker_count))),
+          counts(3ULL * ix.part_of_child.size(), 0), colours(ix.taxa, -1), desired(ix.taxa, -1),
+          marks(ix.frequency.size(), 0), scatter(team, std::vector<std::vector<Item>>(4 * team)),
+          buckets(4 * team) {
+        const size_t parts = ix.frequency.size();
+        for (size_t b = 0; b < 4 * team; ++b)
+            bounds.push_back(ix.parts[parts * b / (4 * team)]);
+    }
+
+    GroupScores groups(const GreedyTree &tree, Id a, Id b, Id c) override {
+        const std::array<Id, 3> groups{{a, b, c}};
+        // present[k][x]: species of group k now holding colour x.
+        size_t present[3][3] = {};
+        for (int k = 0; k < 3; ++k) {
+            const GreedyNode &node = tree.nodes[groups[k]];
+            for (uint32_t pos = node.lo; pos < node.hi; ++pos) {
+                const int colour = colours[tree.leaves[pos]];
+                if (colour >= 0)
+                    ++present[k][colour];
+            }
+        }
+        std::array<int, 3> best{{0, 1, 2}}, order{{0, 1, 2}};
+        size_t kept = 0;
+        bool first = true;
+        do {
+            const size_t here = present[0][order[0]] + present[1][order[1]] + present[2][order[2]];
+            if (first || here > kept) {
+                first = false;
+                kept = here;
+                best = order;
+            }
+        } while (std::next_permutation(order.begin(), order.end()));
+        std::fill(desired.begin(), desired.end(), int8_t(-1));
+        for (int k = 0; k < 3; ++k) {
+            const GreedyNode &node = tree.nodes[groups[k]];
+            for (uint32_t pos = node.lo; pos < node.hi; ++pos)
+                desired[tree.leaves[pos]] = static_cast<int8_t>(best[k]);
+        }
+        update();
+        return {{totals[2 - best[2]], totals[2 - best[1]], totals[2 - best[0]]}};
+    }
+};
+
 // Aggregate rooted-triplet support at backbone nodes without constructing an
 // m-by-m table for each placed taxon. A colour denotes one child of a backbone
 // vertex; the queried taxon is a fixed third colour. The species memberships
@@ -588,88 +800,37 @@ int nni_move_limit(size_t taxa) {
     return 20 + static_cast<int>(std::sqrt(n) * std::log(n) / std::log(2.0));
 }
 
+// Workers share each evaluation (SharedColourState) rather than scoring
+// different nodes from stale colourings of their own.
 int nni_worker_count(size_t taxa, const Config &cfg) {
-    return taxa >= 100 ? std::max(1, std::min(16, cfg.threads)) : 1;
+    return taxa >= 100 ? std::max(1, cfg.threads) : 1;
 }
 
 void refine_nni(GreedyTree &tree, const ColourIndex &index, const Config &cfg) {
     const size_t n = index.taxa;
     const int limit = nni_move_limit(n);
     const int workers = nni_worker_count(n, cfg);
-    std::vector<std::unique_ptr<ColourStateBase>> scorers;
-    for (int i = 0; i < workers; ++i) {
-        if (n <= UINT16_MAX)
-            scorers.emplace_back(new ColourState<uint16_t>(index));
-        else
-            scorers.emplace_back(new ColourState<uint32_t>(index));
-    }
+    std::unique_ptr<ColourStateBase> scorer;
+    if (n <= UINT16_MAX)
+        scorer.reset(new SharedColourState<uint16_t>(index, workers));
+    else
+        scorer.reset(new SharedColourState<uint32_t>(index, workers));
+    // A node's choice depends only on the groups below it, so a cached choice
+    // stays valid until a move changes one of those groups. The move is the
+    // first improving node in postorder.
     std::vector<int> cache(tree.nodes.size(), INT_MIN);
     int applied = 0;
     for (int move = 0; move < limit; ++move) {
         tree.refresh();
         Id parent = none;
         int choice = 0;
-        if (workers == 1) {
-            for (Id node : tree.postorder) {
-                if (cache[node] == INT_MIN)
-                    cache[node] = nni_choice(tree, node, *scorers[0]);
-                if (cache[node]) {
-                    parent = node;
-                    choice = cache[node];
-                    break;
-                }
-            }
-        } else {
-            const size_t window = 24 * workers;
-            for (size_t begin = 0; begin < tree.postorder.size(); begin += window) {
-                const size_t end = std::min(begin + window, tree.postorder.size());
-                const size_t chunk = (end - begin + workers - 1) / workers;
-                std::vector<int> choices(end - begin);
-                size_t known = end;
-                for (size_t i = begin; i < end; ++i) {
-                    int value = choices[i - begin] = cache[tree.postorder[i]];
-                    if (value != INT_MIN && value != 0 && i < known)
-                        known = i;
-                }
-                bool missing = false;
-                for (size_t i = begin; i < known; ++i)
-                    if (choices[i - begin] == INT_MIN) {
-                        missing = true;
-                        break;
-                    }
-                if (!missing) {
-                    if (known < end) {
-                        parent = tree.postorder[known];
-                        choice = choices[known - begin];
-                        break;
-                    }
-                    continue;
-                }
-                std::atomic<size_t> earliest{known};
-                parallel_for(workers, workers, [&](size_t worker) {
-                    size_t first = begin + worker * chunk;
-                    size_t last = std::min(end, first + chunk);
-                    for (size_t i = first; i < last && i < earliest.load(); ++i) {
-                        if (choices[i - begin] != INT_MIN)
-                            continue;
-                        int candidate = nni_choice(tree, tree.postorder[i], *scorers[worker]);
-                        choices[i - begin] = candidate;
-                        if (candidate) {
-                            size_t current = earliest.load();
-                            while (i < current && !earliest.compare_exchange_weak(current, i)) {
-                            }
-                        }
-                    }
-                });
-                for (size_t i = begin; i < end; ++i)
-                    if (choices[i - begin] != INT_MIN)
-                        cache[tree.postorder[i]] = choices[i - begin];
-                size_t first = earliest.load();
-                if (first < end) {
-                    parent = tree.postorder[first];
-                    choice = choices[first - begin];
-                    break;
-                }
+        for (Id node : tree.postorder) {
+            if (cache[node] == INT_MIN)
+                cache[node] = nni_choice(tree, node, *scorer);
+            if (cache[node]) {
+                parent = node;
+                choice = cache[node];
+                break;
             }
         }
         if (parent == none)
@@ -832,59 +993,15 @@ size_t attach_partition_groups(GreedyTree &tree,
     return jobs.size();
 }
 
-// All groups are disjoint. Accumulate their matrices directly during one
-// postorder traversal of each observed component. Small-to-large buckets hold
-// only live group leaves; restricted Tree copies are never materialized here.
-// At a pair's LCA, k - |descendants in its group| is precisely the triplet
-// numerator of the induced (uncompleted) component.
-using GroupBuckets = std::unordered_map<Id, std::vector<Id>>;
-
-GroupBuckets accumulate_groups(const Tree &source, Id node, const std::vector<int> &group_of,
-                               const std::vector<Id> &local_of, const std::vector<uint32_t> &total,
-                               std::vector<Matrix> &numerator, std::vector<Matrix> &denominator) {
-    const Node &original = source.nodes[node];
-    if (original.child == none) {
-        int group = group_of[original.taxon];
-        if (group < 0 || total[group] < 3)
-            return {};
-        GroupBuckets one;
-        one.emplace(static_cast<Id>(group), std::vector<Id>{local_of[original.taxon]});
-        return one;
-    }
-    Id first = original.child, second = source.nodes[first].next;
-    if (second == none || source.nodes[second].next != none)
-        throw std::runtime_error("S3 subset-local components must be binary");
-    GroupBuckets left =
-        accumulate_groups(source, first, group_of, local_of, total, numerator, denominator);
-    GroupBuckets right =
-        accumulate_groups(source, second, group_of, local_of, total, numerator, denominator);
-    if (left.size() < right.size())
-        left.swap(right);
-    for (auto &entry : right) {
-        Id group = entry.first;
-        auto found = left.find(group);
-        if (found == left.end()) {
-            left.emplace(group, std::move(entry.second));
-            continue;
-        }
-        std::vector<Id> &a = found->second;
-        std::vector<Id> &b = entry.second;
-        double num = double(total[group] - a.size() - b.size());
-        double den = double(total[group] - 2);
-        Matrix &nums = numerator[group];
-        Matrix &dens = denominator[group];
-        for (Id i : a)
-            for (Id j : b) {
-                nums.set(i, j, nums.get(i, j) + num);
-                dens.set(i, j, dens.get(i, j) + den);
-            }
-        if (a.size() < b.size())
-            a.swap(b);
-        a.insert(a.end(), b.begin(), b.end());
-    }
-    return left;
-}
-
+// All groups are disjoint. In one component, two leaves of a group with k
+// leaves there meet at their LCA, which has some number d of the group's
+// leaves below it; k - d is precisely the triplet numerator of the induced
+// (uncompleted) component and k - 2 its denominator. In DFS order a group's
+// leaves below any node are contiguous, and the LCAs of consecutive leaves
+// form its virtual tree, so one leaf sweep per component finds every pair
+// once. Components are independent and run on all workers; each update adds
+// an integer-valued double far below 2^53, so the sums are exact and do not
+// depend on the order in which workers apply them.
 std::vector<Matrix> partition_matrices(const std::vector<Tree> &components,
                                        const std::vector<std::vector<Id>> &groups, size_t n,
                                        const Config &cfg) {
@@ -907,23 +1024,101 @@ std::vector<Matrix> partition_matrices(const std::vector<Tree> &components,
             local_of[taxon] = i;
         }
     }
-    std::vector<uint32_t> total(groups.size(), 0);
-    for (const Tree &source : components) {
-        std::fill(total.begin(), total.end(), 0);
-        for (Id taxon : source.leaves)
-            if (group_of[taxon] >= 0)
-                ++total[group_of[taxon]];
-        accumulate_groups(source, source.root, group_of, local_of, total, matrices, denominators);
-    }
-    for (size_t g = 0; g < matrices.size(); ++g) {
+    std::vector<std::mutex> locks(groups.size());
+    std::atomic<size_t> next{0};
+    const int workers = std::max(1, std::min<int>(cfg.threads, int(std::min<size_t>(
+                                                     components.size(), INT32_MAX))));
+    parallel_for(size_t(workers), workers, [&](size_t) {
+        struct Item {
+            uint32_t group, pos;
+            Id local;
+            uint32_t depth; // depth of the LCA with the group's previous leaf
+        };
+        std::vector<Id> species;
+        std::vector<uint32_t> gaps, stack, last(groups.size(), 0), total(groups.size(), 0), lo, hi;
+        std::vector<Item> items;
+        auto depth = [&](uint32_t gap) { return gaps[gap] >> 1; };
+        for (size_t c; (c = next++) < components.size();) {
+            if (!dense_placement_detail::flatten(components[c], n, species, gaps))
+                throw std::runtime_error("S3 subset-local components must be binary");
+            for (Id taxon : species)
+                if (group_of[taxon] >= 0)
+                    ++total[group_of[taxon]];
+            items.clear();
+            stack.clear();
+            for (uint32_t pos = 0; pos < species.size(); ++pos) {
+                if (pos) {
+                    const uint32_t gap = pos - 1;
+                    while (!stack.empty() && depth(stack.back()) >= depth(gap))
+                        stack.pop_back();
+                    stack.push_back(gap);
+                }
+                const int group = group_of[species[pos]];
+                if (group < 0 || total[group] < 3)
+                    continue;
+                uint32_t meet = 0;
+                if (last[group])
+                    // The strict suffix minima of the gaps hold the LCA of an
+                    // earlier leaf and this one: the first at or after it.
+                    meet = depth(*std::lower_bound(stack.begin(), stack.end(), last[group] - 1));
+                last[group] = pos + 1;
+                items.push_back({uint32_t(group), pos, local_of[species[pos]], meet});
+            }
+            std::stable_sort(items.begin(), items.end(),
+                             [](const Item &a, const Item &b) { return a.group < b.group; });
+            for (size_t begin = 0; begin < items.size();) {
+                const uint32_t group = items[begin].group;
+                size_t end = begin + 1;
+                while (end < items.size() && items[end].group == group)
+                    ++end;
+                // Virtual node i joins leaves [lo[i], i) and [i, hi[i]): its
+                // range ends at the nearest shallower meetings on either side.
+                const uint32_t count = uint32_t(end - begin);
+                const Item *run = items.data() + begin;
+                lo.assign(count, 0);
+                hi.assign(count, count);
+                stack.clear();
+                for (uint32_t i = 1; i < count; ++i) {
+                    // Meetings on one root path have distinct depths.
+                    while (!stack.empty() && run[stack.back()].depth > run[i].depth) {
+                        hi[stack.back()] = i;
+                        stack.pop_back();
+                    }
+                    lo[i] = stack.empty() ? 0 : stack.back();
+                    stack.push_back(i);
+                }
+                const double k = total[group];
+                const double den = k - 2;
+                Matrix &nums = matrices[group];
+                Matrix &dens = denominators[group];
+                std::lock_guard<std::mutex> guard(locks[group]);
+                for (uint32_t i = 1; i < count; ++i) {
+                    const double num = k - double(hi[i] - lo[i]);
+                    for (uint32_t a = lo[i]; a < i; ++a)
+                        for (uint32_t b = i; b < hi[i]; ++b) {
+                            const Id x = run[a].local, y = run[b].local;
+                            nums.set(x, y, nums.get(x, y) + num);
+                            dens.set(x, y, dens.get(x, y) + den);
+                        }
+                }
+                begin = end;
+            }
+            for (const Item &item : items)
+                last[item.group] = 0;
+            for (Id taxon : species)
+                if (group_of[taxon] >= 0)
+                    total[group_of[taxon]] = 0;
+        }
+    });
+    parallel_for(matrices.size(), cfg.threads, [&](size_t g) {
         Matrix &num = matrices[g];
         const Matrix &den = denominators[g];
         for (size_t i = 0; i < num.values.size(); ++i)
             num.values[i] = den.values[i] > 0 ? num.values[i] / den.values[i] : 0;
         denominators[g] = Matrix{};
-    }
+    });
     log(cfg, "S3 partition matrices: " + std::to_string(groups.size()) +
-                 " disjoint groups in one DISCO traversal");
+                 " disjoint groups, one leaf sweep per DISCO component");
     return matrices;
 }
 
@@ -954,14 +1149,13 @@ std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
     restricted.erase(std::remove_if(restricted.begin(), restricted.end(),
                                     [](const Tree &tree) { return tree.root == none; }),
                      restricted.end());
-    Matrix matrix = triplet_matrix(restricted, n, cfg, n >= 64);
-    bool missing = false;
-    for (const Tree &tree : restricted)
-        if (cardinality(tree.missing)) {
-            missing = true;
-            break;
-        }
-    std::vector<Id> rows = missing ? sorted_rows(matrix, cfg) : std::vector<Id>{};
+    // S2's similarity: one packed half matrix, from which the completion
+    // anchors (the nearest present species, as complete_tree with the rank
+    // rows of sorted_rows would choose) are taken before UPGMA consumes it.
+    SimilarityMatrix matrix = similarity_matrix(restricted, n, cfg, n >= 64);
+    std::vector<std::vector<Id>> anchors =
+        completion_anchors(restricted, matrix, true, cfg, nullptr, completion_list_width());
+    Tree guide = upgma(std::move(matrix), cfg);
     std::vector<Tree> guides;
     if (!candidates)
         guides.reserve(restricted.size() + 1);
@@ -973,7 +1167,8 @@ std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
         parallel_for(count, cfg.threads, [&](size_t i) {
             Tree &tree = restricted[from + i];
             if (cardinality(tree.missing))
-                complete_tree(tree, rows, n, true);
+                complete_tree_anchored(tree, anchors[from + i], n, true);
+            std::vector<Id>().swap(anchors[from + i]);
         });
         if (candidates) {
             // Prepare independent tree fingerprints on workers, then intern
@@ -1000,8 +1195,6 @@ std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
             tree = Tree{}; // I2 retains only shared compact membership indexes.
         }
     }
-    std::vector<Id>().swap(rows);
-    Tree guide = upgma(std::move(matrix), cfg);
     if (candidates)
         candidates->add_tree(guide, false);
     else
@@ -1127,6 +1320,20 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
     log(cfg, "S3 subset-local duplication scope: " + std::to_string(disco.trees.size()) +
                  " observed components retained; aggregate triplet placements (" +
                  (use_cuda ? "CUDA" : "CPU") + ")");
+    // Binary gene trees support placement tables built directly on the gene
+    // trees; their totals equal the observation-based scorers' exactly.
+    DenseForest forest;
+    bool dense = false;
+    if (use_cuda) {
+        const auto start = std::chrono::steady_clock::now();
+        dense = make_dense_forest(genes, n, cfg.threads, forest);
+        if (dense)
+            log(cfg, "S3 dense placement forest: " + std::to_string(forest.species.size()) +
+                         " gene leaves, " + std::to_string(forest.bytes() >> 20) + " MiB");
+        else
+            log(cfg, "S3 dense placement needs binary gene trees; observation-based placement");
+        s3_elapsed(cfg, "dense placement forest", start);
+    }
     log(cfg, "Temporary S3: partition trees use subset-local triplet DP");
     JavaRandom random(cfg.seed);
     std::vector<Tree> proposals;
@@ -1154,7 +1361,21 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
             const PlacementIndexView view{colour.taxa, colour.parts, colour.part_of_child,
                                           colour.memberships, colour.offsets, colour.frequency};
             std::unique_ptr<CudaPlacement> gpu;
-            if (use_cuda) {
+            if (dense) {
+                try {
+                    const std::vector<Id> queries(order.begin() + m, order.end());
+                    gpu = make_cuda_dense_placement(forest, tree.leaves, placement_branches(tree),
+                                                    queries, cfg);
+                } catch (const std::length_error &error) {
+                    log(cfg, std::string("S3 dense placement does not fit; observation-based "
+                                         "placement: ") + error.what());
+                } catch (const CudaMemoryError &error) {
+                    log(cfg, std::string("S3 dense placement does not fit; observation-based "
+                                         "placement: ") + error.what());
+                }
+            }
+            const bool dense_gpu = bool(gpu);
+            if (use_cuda && !gpu) {
                 try {
                     gpu = make_cuda_placement(view, tree.leaves, placement_branches(tree), cfg);
                     if (!gpu && cfg.gpu_strict)
@@ -1194,7 +1415,8 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
             const size_t batch_size = std::max<size_t>(1, std::min<size_t>(
                 gpu ? 512 : sparse ? size_t(std::max(1, cfg.threads)) * 8 : workers * 8,
                 result_budget / per_result));
-            log(cfg, "S3 placement scorer: " + std::string(gpu ? "CUDA node aggregates" :
+            log(cfg, "S3 placement scorer: " + std::string(dense_gpu ? "CUDA dense gene-tree tables" :
+                gpu ? "CUDA node aggregates" :
                 sparse ? "CPU sparse virtual-tree DP" : "CPU incremental colour DP") +
                 "; " + std::to_string(gpu || sparse ? 0 : workers) +
                 " CPU states; query batch " + std::to_string(batch_size));

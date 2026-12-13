@@ -1148,14 +1148,13 @@ std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
     restricted.erase(std::remove_if(restricted.begin(), restricted.end(),
                                     [](const Tree &tree) { return tree.root == none; }),
                      restricted.end());
-    Matrix matrix = triplet_matrix(restricted, n, cfg, n >= 64);
-    bool missing = false;
-    for (const Tree &tree : restricted)
-        if (cardinality(tree.missing)) {
-            missing = true;
-            break;
-        }
-    std::vector<Id> rows = missing ? sorted_rows(matrix, cfg) : std::vector<Id>{};
+    // S2's similarity: one packed half matrix, from which the completion
+    // anchors (the nearest present species, as complete_tree with the rank
+    // rows of sorted_rows would choose) are taken before UPGMA consumes it.
+    SimilarityMatrix matrix = similarity_matrix(restricted, n, cfg, n >= 64);
+    std::vector<std::vector<Id>> anchors =
+        completion_anchors(restricted, matrix, true, cfg, nullptr, completion_list_width());
+    Tree guide = upgma(std::move(matrix), cfg);
     std::vector<Tree> guides;
     if (!candidates)
         guides.reserve(restricted.size() + 1);
@@ -1167,7 +1166,8 @@ std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
         parallel_for(count, cfg.threads, [&](size_t i) {
             Tree &tree = restricted[from + i];
             if (cardinality(tree.missing))
-                complete_tree(tree, rows, n, true);
+                complete_tree_anchored(tree, anchors[from + i], n, true);
+            std::vector<Id>().swap(anchors[from + i]);
         });
         if (candidates) {
             // Prepare independent tree fingerprints on workers, then intern
@@ -1194,8 +1194,6 @@ std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
             tree = Tree{}; // I2 retains only shared compact membership indexes.
         }
     }
-    std::vector<Id>().swap(rows);
-    Tree guide = upgma(std::move(matrix), cfg);
     if (candidates)
         candidates->add_tree(guide, false);
     else

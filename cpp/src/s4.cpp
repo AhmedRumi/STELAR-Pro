@@ -983,28 +983,14 @@ void complete_tree_anchored(Tree &tree, const std::vector<Id> &anchors, size_t n
     complete_with_anchors(tree, anchors, n, scoped);
 }
 
-std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &trees,
-                                                const SimilarityMatrix &matrix, bool scoped,
-                                                const Config &cfg, CompletionStats *stats,
-                                                size_t width) {
-    const size_t n = matrix.n, count = trees.size();
-    auto missing_of = [&](const Tree &tree) {
-        return scoped ? tree.missing : set_difference(full_set(n), tree.taxa());
-    };
-    std::vector<std::vector<Id>> anchors(count);
-    std::vector<uint8_t> open(count, 0);
-    parallel_for(count, cfg.threads,
-                 [&](size_t c) { open[c] = cardinality(missing_of(trees[c])) ? 1 : 0; });
-    std::vector<Id> incomplete;
-    for (size_t c = 0; c < count; ++c)
-        if (open[c])
-            incomplete.push_back(Id(c));
-    std::vector<uint8_t>().swap(open);
-    if (stats)
-        *stats = CompletionStats();
-    if (incomplete.empty() || !n)
-        return anchors;
+NearestLists nearest_lists(const SimilarityMatrix &matrix, const Config &cfg, size_t width) {
+    NearestLists result;
+    const size_t n = matrix.n;
+    result.n = n;
+    if (!n)
+        return result;
     width = std::min(std::max<size_t>(width, 1), n);
+    result.width = width;
     const double *values = matrix.values.data();
     // The first `width` entries of the row sorted_rows would give: Java sorts
     // distance, 1 - similarity, and among equal distances the larger id first
@@ -1014,7 +1000,8 @@ std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &trees,
     // every earlier row a once and offers a to the species of its range from
     // that row's cells (a, b), a short contiguous piece per row. A column of
     // the packed triangle, one cache and TLB miss per cell, is never walked.
-    std::vector<Id> lists(n * width);
+    std::vector<Id> &lists = result.ids;
+    lists.assign(n * width, 0);
     struct Near {
         double distance;
         Id id;
@@ -1080,7 +1067,86 @@ std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &trees,
                 lists[x * width + rank] = heap[rank].id;
         }
     });
-    std::vector<Near>().swap(heaps);
+    return result;
+}
+
+Id nearest_present(const NearestLists &lists, const SimilarityMatrix &matrix, Id x,
+                   const uint8_t *present, const std::vector<Id> &held, bool *searched,
+                   uint64_t *reads) {
+    const size_t n = matrix.n, width = lists.width;
+    if (searched)
+        *searched = false;
+    if (x >= n || lists.n != n || !width)
+        throw std::invalid_argument("nearest species lists do not match the matrix");
+    const Id *list = lists.ids.data() + size_t(x) * width;
+    for (size_t rank = 0; rank < width; ++rank)
+        if (present[list[rank]])
+            return list[rank];
+    // None of the nearest `width` species is present: the nearest of the
+    // present species, by the same order. The order is total, so the species
+    // may be visited in any order. Many present species are visited by id:
+    // the cells of x's column come at increasing addresses and are fetched
+    // ahead, those of its row are contiguous.
+    const double *values = matrix.values.data();
+    Id anchor = none;
+    double nearest = 0;
+    auto take = [&](Id a, double d) {
+        if (anchor == none || d < nearest || (d == nearest && a > anchor)) {
+            anchor = a;
+            nearest = d;
+        }
+    };
+    if (held.size() * 8 < n)
+        for (Id a : held)
+            take(a, 1.0 - values[cell_index(n, x, a)]);
+    else {
+        constexpr size_t ahead = 16;
+        for (size_t a = 0; a < x; ++a) {
+            if (a + ahead < x && present[a + ahead])
+                __builtin_prefetch(values + row_offset(n, a + ahead) + (x - (a + ahead) - 1));
+            if (present[a])
+                take(Id(a), 1.0 - values[row_offset(n, a) + (x - a - 1)]);
+        }
+        const double *row = values + row_offset(n, x);
+        for (size_t a = size_t(x) + 1; a < n; ++a)
+            if (present[a])
+                take(Id(a), 1.0 - row[a - x - 1]);
+    }
+    if (searched)
+        *searched = true;
+    if (reads)
+        *reads += held.size();
+    return anchor;
+}
+
+namespace {
+std::vector<std::vector<Id>> anchors_of(const std::vector<Tree> &trees,
+                                        const SimilarityMatrix &matrix, bool scoped,
+                                        const Config &cfg, CompletionStats *stats,
+                                        const NearestLists *given, size_t width) {
+    const size_t n = matrix.n, count = trees.size();
+    auto missing_of = [&](const Tree &tree) {
+        return scoped ? tree.missing : set_difference(full_set(n), tree.taxa());
+    };
+    std::vector<std::vector<Id>> anchors(count);
+    std::vector<uint8_t> open(count, 0);
+    parallel_for(count, cfg.threads,
+                 [&](size_t c) { open[c] = cardinality(missing_of(trees[c])) ? 1 : 0; });
+    std::vector<Id> incomplete;
+    for (size_t c = 0; c < count; ++c)
+        if (open[c])
+            incomplete.push_back(Id(c));
+    std::vector<uint8_t>().swap(open);
+    if (stats)
+        *stats = CompletionStats();
+    if (incomplete.empty() || !n)
+        return anchors;
+    NearestLists own;
+    const NearestLists *lists = given;
+    if (!lists) {
+        own = nearest_lists(matrix, cfg, width);
+        lists = &own;
+    }
     std::atomic<uint64_t> insertions{0}, hits{0}, searches{0}, reads{0};
     parallel_for(incomplete.size(), cfg.threads, [&](size_t at) {
         thread_local std::vector<uint8_t> present; // all zero between trees
@@ -1115,51 +1181,15 @@ std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &trees,
         for (Id x : members(missing)) {
             if (x >= n || present[x])
                 throw std::runtime_error("invalid missing species in DISCO scope");
-            Id anchor = none;
-            const Id *list = lists.data() + size_t(x) * width;
-            for (size_t rank = 0; rank < width; ++rank)
-                if (present[list[rank]]) {
-                    anchor = list[rank];
-                    break;
-                }
-            if (anchor != none)
-                ++from_list;
-            else {
-                // None of the nearest `width` species is in the tree: the
-                // nearest of the tree's own species, by the same order. The
-                // order is total, so the species may be visited in any order.
-                // A component with many species is visited by id: the cells
-                // of x's column come at increasing addresses and are fetched
-                // ahead, those of its row are contiguous.
-                double nearest = 0;
-                auto take = [&](Id a, double d) {
-                    if (anchor == none || d < nearest || (d == nearest && a > anchor)) {
-                        anchor = a;
-                        nearest = d;
-                    }
-                };
-                if (held.size() * 8 < n)
-                    for (Id a : held)
-                        take(a, 1.0 - values[cell_index(n, x, a)]);
-                else {
-                    constexpr size_t ahead = 16;
-                    for (size_t a = 0; a < x; ++a) {
-                        if (a + ahead < x && present[a + ahead])
-                            __builtin_prefetch(values + row_offset(n, a + ahead) +
-                                               (x - (a + ahead) - 1));
-                        if (present[a])
-                            take(Id(a), 1.0 - values[row_offset(n, a) + (x - a - 1)]);
-                    }
-                    const double *row = values + row_offset(n, x);
-                    for (size_t a = size_t(x) + 1; a < n; ++a)
-                        if (present[a])
-                            take(Id(a), 1.0 - row[a - x - 1]);
-                }
+            bool search = false;
+            const Id anchor =
+                nearest_present(*lists, matrix, x, present.data(), held, &search, &read);
+            if (search)
                 ++searched;
-                read += held.size();
-                if (anchor == none)
-                    throw std::runtime_error("empty completion component has no anchor");
-            }
+            else
+                ++from_list;
+            if (anchor == none)
+                throw std::runtime_error("empty completion component has no anchor");
             chosen.push_back(anchor);
             present[x] = 1;
             held.push_back(x);
@@ -1172,19 +1202,34 @@ std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &trees,
     if (stats) {
         stats->trees = incomplete.size();
         stats->insertions = insertions;
-        stats->list_width = width;
+        stats->list_width = lists->width;
         stats->list_hits = hits;
         stats->searches = searches;
         stats->search_reads = reads;
     }
     return anchors;
 }
+} // namespace
+
+std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &trees,
+                                                const SimilarityMatrix &matrix, bool scoped,
+                                                const Config &cfg, CompletionStats *stats,
+                                                size_t width) {
+    return anchors_of(trees, matrix, scoped, cfg, stats, nullptr, width);
+}
+
+std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &trees,
+                                                const SimilarityMatrix &matrix,
+                                                const NearestLists &lists, bool scoped,
+                                                const Config &cfg, CompletionStats *stats) {
+    return anchors_of(trees, matrix, scoped, cfg, stats, &lists, lists.width);
+}
 
 // Nearest species kept per species for the completion anchors: any width
 // gives the same anchors; a wider list means fewer searches over a whole
 // component and 20 more bytes per species and entry while the lists are made.
 // STELAR_COMPLETION_LIST_WIDTH sets it.
-static size_t completion_list_width() {
+size_t completion_list_width() {
     if (const char *text = std::getenv("STELAR_COMPLETION_LIST_WIDTH")) {
         char *end = nullptr;
         const unsigned long long width = std::strtoull(text, &end, 10);

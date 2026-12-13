@@ -59,6 +59,16 @@ per-cut masks are trimmed packed 64-bit words. A shared O(n log n) guide index
 uses leaf intervals, not one species bitset per guide node. Top-down workers
 reuse one O(n) original-anchor array. All planning is iterative.
 
+As in production s2, the triplet similarity is one packed half matrix (CUDA
+row tiles when allowed) and the completion anchors come from the 64 nearest
+species of every species plus a search over a component's species, never an
+n x n rank table. Top-down routing reads the same lists and matrix, also for
+filtered components, before UPGMA consumes the matrix. Guide-bounded scopes
+need the UPGMA guide before completion, so UPGMA runs on a copy of the matrix
+(at most the memory of the former matrix plus rank table). test_scopes checks
+both kinds against the rank-table stages: masks, completions, guide and
+candidate counts, including list widths that force the search.
+
 Scope assignment and ordinary completion run across independent family/component
 slots. Candidate extraction is deterministic in input/component order. Completed
 graphs are destroyed immediately after a bounded batch is emitted; the code
