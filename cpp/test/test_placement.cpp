@@ -303,6 +303,146 @@ void check_64bit_coefficients(bool gpu) {
         assert(device && device->evaluate({m})[0] == totals);
     }
 }
+// A random rooted gene tree with repeated species, random speciation and
+// duplication events and, optionally, unary nodes.
+Tree random_gene(JavaRandom &rng, size_t taxa, size_t leaves, bool unary) {
+    Tree gene;
+    std::vector<Id> active;
+    for (size_t i = 0; i < leaves; ++i)
+        active.push_back(gene.add_leaf(Id(rng.next_int(int(taxa)))));
+    while (active.size() > 1) {
+        const size_t a = rng.next_int(int(active.size()));
+        const Id left = active[a];
+        active.erase(active.begin() + a);
+        const size_t b = rng.next_int(int(active.size()));
+        const Id right = active[b];
+        active.erase(active.begin() + b);
+        Id joined = gene.add_internal({left, right}, rng.next_int(3) ? SPECIATION : DUPLICATION);
+        if (unary && rng.next_int(4) == 0)
+            joined = gene.add_internal({joined}, rng.next_int(2) ? SPECIATION : DUPLICATION);
+        active.push_back(joined);
+    }
+    gene.root = active[0];
+    gene.index();
+    return gene;
+}
+
+GreedyTree random_backbone(JavaRandom &rng, size_t taxa, const std::vector<Id> &species) {
+    GreedyTree tree(taxa);
+    std::vector<Id> active;
+    for (Id s : species)
+        active.push_back(tree.leaf(s));
+    while (active.size() > 1) {
+        const size_t a = rng.next_int(int(active.size()));
+        const Id left = active[a];
+        active.erase(active.begin() + a);
+        const size_t b = rng.next_int(int(active.size()));
+        const Id right = active[b];
+        active.erase(active.begin() + b);
+        active.push_back(tree.joint(left, right));
+    }
+    tree.root = active[0];
+    tree.refresh();
+    return tree;
+}
+
+// The dense gene-tree tables must reproduce the observation-based totals
+// exactly, for multi-copy trees, duplications, unary nodes, repeated
+// families, species absent from every tree and trees with < 2 backbone copies.
+void check_dense_placement(Intersection mode, bool gpu) {
+    JavaRandom rng(424242);
+    for (int trial = 0; trial < 120; ++trial) {
+        const size_t taxa = 6 + rng.next_int(30);
+        Registry registry;
+        for (size_t i = 0; i < taxa; ++i)
+            registry.add("s" + std::to_string(i));
+        std::vector<Tree> genes;
+        const int families = 1 + rng.next_int(8);
+        for (int f = 0; f < families; ++f)
+            genes.push_back(random_gene(rng, taxa - 1, 1 + rng.next_int(int(3 * taxa)), trial % 3 == 0));
+        if (trial % 4 == 0)
+            genes.push_back(genes[0]);
+        const Observations observed = build_observations(genes, mode);
+        const ColourIndex index(observed, taxa);
+        DenseForest forest;
+        assert(make_dense_forest(genes, taxa, 4, forest));
+        std::vector<Id> order(taxa);
+        std::iota(order.begin(), order.end(), 0);
+        rng.shuffle(order);
+        const size_t m = 3 + rng.next_int(int(taxa - 4));
+        GreedyTree tree = random_backbone(rng, taxa, std::vector<Id>(order.begin(), order.begin() + m));
+        const std::vector<Id> queries(order.begin() + m, order.end());
+        const auto branches = placement_branches(tree);
+        const auto dense = dense_placement_cpu(forest, tree.leaves, branches, queries);
+        PlacementState<uint32_t> state(index);
+        const PlacementIndexView view{index.taxa, index.parts, index.part_of_child,
+                                      index.memberships, index.offsets, index.frequency};
+        auto sparse = make_sparse_placement_plan(view, tree.leaves, branches);
+        for (size_t q = 0; q < queries.size(); ++q) {
+            const auto expected = state.evaluate(tree, queries[q]);
+            assert(dense[q] == expected);
+            assert(sparse->evaluate(queries[q]) == expected);
+        }
+        if (gpu) {
+            Config cfg;
+            cfg.quiet = true;
+            cfg.gpu_strict = true;
+            auto device = make_cuda_dense_placement(forest, tree.leaves, branches, queries, cfg);
+            assert(device);
+            assert(device->evaluate(queries) == dense);
+            std::vector<Id> reversed(queries.rbegin(), queries.rend());
+            const auto again = device->evaluate(reversed);
+            for (size_t q = 0; q < queries.size(); ++q)
+                assert(again[q] == dense[queries.size() - 1 - q]);
+        }
+    }
+    Registry registry;
+    Tree polytomy = parse_newick("((a,b,c)S,d)S;", registry);
+    DenseForest forest;
+    assert(!make_dense_forest({polytomy}, registry.size(), 1, forest));
+}
+
+// Small CUDA budgets split the queries into passes and the trees into chunks.
+void check_dense_chunks() {
+    JavaRandom rng(97531);
+    constexpr size_t taxa = 800, m = 31;
+    std::vector<Tree> genes;
+    for (int f = 0; f < 40; ++f)
+        genes.push_back(random_gene(rng, taxa, 900, f % 5 == 0));
+    DenseForest forest;
+    assert(make_dense_forest(genes, taxa, 8, forest));
+    std::vector<Id> order(taxa);
+    std::iota(order.begin(), order.end(), 0);
+    rng.shuffle(order);
+    GreedyTree tree = random_backbone(rng, taxa, std::vector<Id>(order.begin(), order.begin() + m));
+    const std::vector<Id> queries(order.begin() + m, order.end());
+    const auto branches = placement_branches(tree);
+    const auto expected = dense_placement_cpu(forest, tree.leaves, branches, queries);
+    const Observations observed = build_observations(genes, Intersection::I2);
+    const ColourIndex index(observed, taxa);
+    const PlacementIndexView view{index.taxa, index.parts, index.part_of_child,
+                                  index.memberships, index.offsets, index.frequency};
+    auto sparse = make_sparse_placement_plan(view, tree.leaves, branches);
+    for (size_t q = 0; q < queries.size(); ++q)
+        assert(sparse->evaluate(queries[q]) == expected[q]);
+    for (int cap : {1, 0}) {
+        Config cfg;
+        cfg.quiet = true;
+        cfg.gpu_strict = true;
+        cfg.gpu_treewalk_cap_mb = cap;
+        auto device = make_cuda_dense_placement(forest, tree.leaves, branches, queries, cfg);
+        assert(device);
+        for (size_t begin = 0; begin < queries.size(); begin += 97) {
+            const size_t end = std::min(queries.size(), begin + 97);
+            const auto scores =
+                device->evaluate(std::vector<Id>(queries.begin() + begin, queries.begin() + end));
+            for (size_t q = begin; q < end; ++q)
+                assert(scores[q - begin] == expected[q]);
+        }
+        assert(device->evaluate({queries.back(), queries.front()}) ==
+               (std::vector<std::vector<PlacementNodeTotals>>{expected.back(), expected.front()}));
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -318,5 +458,9 @@ int main(int argc, char **argv) {
         check_cuda_tiles();
     check_wide_placement(gpu);
     check_64bit_coefficients(gpu);
-    std::cout << "aggregate placement: exact node scores, edge ties, RNG and reuse pass\n";
+    check_dense_placement(Intersection::I1, gpu);
+    check_dense_placement(Intersection::I2, gpu);
+    if (gpu)
+        check_dense_chunks();
+    std::cout << "aggregate placement: exact node scores, edge ties, RNG, reuse and dense gene-tree tables pass\n";
 }

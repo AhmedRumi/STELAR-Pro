@@ -85,6 +85,9 @@ void check_deltas_and_colours() {
     ColourIndex index(observations, registry.size());
     ColourState<uint16_t> narrow(index);
     ColourState<uint32_t> wide(index);
+    // The shared state on one and on several workers, always split.
+    SharedColourState<uint16_t> shared(index, 4, 0);
+    SharedColourState<uint32_t> shared_wide(index, 1, 0);
     for (int repeat = 0; repeat < 10; ++repeat)
         for (Id id : full.postorder) {
             const GreedyNode &p = full.nodes[id];
@@ -106,8 +109,217 @@ void check_deltas_and_colours() {
                         }
                 assert(narrow.groups(full, a, b, c) == expected);
                 assert(wide.groups(full, a, b, c) == expected);
+                assert(shared.groups(full, a, b, c) == expected);
+                assert(shared_wide.groups(full, a, b, c) == expected);
             }
         }
+}
+
+// The previous serial accumulation, kept as the bitwise reference.
+using GroupBuckets = std::unordered_map<Id, std::vector<Id>>;
+
+GroupBuckets reference_accumulate(const Tree &source, Id node, const std::vector<int> &group_of,
+                               const std::vector<Id> &local_of, const std::vector<uint32_t> &total,
+                               std::vector<Matrix> &numerator, std::vector<Matrix> &denominator) {
+    const Node &original = source.nodes[node];
+    if (original.child == none) {
+        int group = group_of[original.taxon];
+        if (group < 0 || total[group] < 3)
+            return {};
+        GroupBuckets one;
+        one.emplace(static_cast<Id>(group), std::vector<Id>{local_of[original.taxon]});
+        return one;
+    }
+    Id first = original.child, second = source.nodes[first].next;
+    if (second == none || source.nodes[second].next != none)
+        throw std::runtime_error("S3 subset-local components must be binary");
+    GroupBuckets left =
+        reference_accumulate(source, first, group_of, local_of, total, numerator, denominator);
+    GroupBuckets right =
+        reference_accumulate(source, second, group_of, local_of, total, numerator, denominator);
+    if (left.size() < right.size())
+        left.swap(right);
+    for (auto &entry : right) {
+        Id group = entry.first;
+        auto found = left.find(group);
+        if (found == left.end()) {
+            left.emplace(group, std::move(entry.second));
+            continue;
+        }
+        std::vector<Id> &a = found->second;
+        std::vector<Id> &b = entry.second;
+        double num = double(total[group] - a.size() - b.size());
+        double den = double(total[group] - 2);
+        Matrix &nums = numerator[group];
+        Matrix &dens = denominator[group];
+        for (Id i : a)
+            for (Id j : b) {
+                nums.set(i, j, nums.get(i, j) + num);
+                dens.set(i, j, dens.get(i, j) + den);
+            }
+        if (a.size() < b.size())
+            a.swap(b);
+        a.insert(a.end(), b.begin(), b.end());
+    }
+    return left;
+}
+
+std::vector<Matrix> reference_partition_matrices(const std::vector<Tree> &components,
+                                       const std::vector<std::vector<Id>> &groups, size_t n,
+                                       const Config &) {
+    std::vector<int> group_of(n, -1);
+    std::vector<Id> local_of(n, none);
+    std::vector<Matrix> matrices, denominators;
+    matrices.reserve(groups.size());
+    denominators.reserve(groups.size());
+    for (Id g = 0; g < groups.size(); ++g) {
+        size_t m = groups[g].size();
+        matrices.emplace_back(m >= 3 ? m : 0);
+        denominators.emplace_back(m >= 3 ? m : 0);
+        if (m < 3)
+            continue;
+        for (Id i = 0; i < m; ++i) {
+            Id taxon = groups[g][i];
+            if (group_of[taxon] >= 0)
+                throw std::runtime_error("Overlapping S3 partition groups");
+            group_of[taxon] = static_cast<int>(g);
+            local_of[taxon] = i;
+        }
+    }
+    std::vector<uint32_t> total(groups.size(), 0);
+    for (const Tree &source : components) {
+        std::fill(total.begin(), total.end(), 0);
+        for (Id taxon : source.leaves)
+            if (group_of[taxon] >= 0)
+                ++total[group_of[taxon]];
+        reference_accumulate(source, source.root, group_of, local_of, total, matrices, denominators);
+    }
+    for (size_t g = 0; g < matrices.size(); ++g) {
+        Matrix &num = matrices[g];
+        const Matrix &den = denominators[g];
+        for (size_t i = 0; i < num.values.size(); ++i)
+            num.values[i] = den.values[i] > 0 ? num.values[i] / den.values[i] : 0;
+        denominators[g] = Matrix{};
+    }
+    return matrices;
+}
+
+
+// Random single-copy binary components and disjoint groups, including groups
+// below three leaves and species outside every group.
+void check_parallel_group_matrices() {
+    JavaRandom rng(6061);
+    for (int trial = 0; trial < 40; ++trial) {
+        const size_t n = 8 + rng.next_int(60);
+        std::vector<Tree> components;
+        for (int c = 0, count = 1 + rng.next_int(30); c < count; ++c) {
+            std::vector<Id> taxa(n);
+            std::iota(taxa.begin(), taxa.end(), 0);
+            rng.shuffle(taxa);
+            Tree tree;
+            std::vector<Id> active;
+            for (size_t i = 0, size = 1 + rng.next_int(int(n)); i < size; ++i)
+                active.push_back(tree.add_leaf(taxa[i]));
+            while (active.size() > 1) {
+                const size_t a = rng.next_int(int(active.size()));
+                const Id left = active[a];
+                active.erase(active.begin() + a);
+                const size_t b = rng.next_int(int(active.size()));
+                const Id right = active[b];
+                active.erase(active.begin() + b);
+                active.push_back(tree.add_internal({left, right}));
+            }
+            tree.root = active[0];
+            tree.index();
+            components.push_back(std::move(tree));
+        }
+        std::vector<Id> taxa(n);
+        std::iota(taxa.begin(), taxa.end(), 0);
+        rng.shuffle(taxa);
+        std::vector<std::vector<Id>> groups(1 + rng.next_int(6));
+        for (Id taxon : taxa)
+            if (rng.next_int(5))
+                groups[rng.next_int(int(groups.size()))].push_back(taxon);
+        Config cfg;
+        cfg.quiet = true;
+        cfg.threads = 1 + trial % 8;
+        const auto expected = reference_partition_matrices(components, groups, n, cfg);
+        const auto actual = partition_matrices(components, groups, n, cfg);
+        assert(actual.size() == expected.size());
+        for (size_t g = 0; g < groups.size(); ++g)
+            assert(actual[g].n == expected[g].n && actual[g].values == expected[g].values);
+    }
+}
+
+// The shared NNI state against the per-worker colour state on random
+// multi-copy families, along arbitrary sequences of evaluations.
+void check_shared_colour_state() {
+    JavaRandom rng(51515);
+    for (int trial = 0; trial < 12; ++trial) {
+        const size_t taxa = 10 + rng.next_int(50);
+        std::vector<Tree> genes;
+        for (int f = 0, families = 1 + rng.next_int(12); f < families; ++f) {
+            Tree gene;
+            std::vector<Id> active;
+            for (int i = 0, leaves = 2 + rng.next_int(int(2 * taxa)); i < leaves; ++i)
+                active.push_back(gene.add_leaf(Id(rng.next_int(int(taxa)))));
+            while (active.size() > 1) {
+                const size_t width = active.size() > 2 && rng.next_int(6) == 0 ? 3 : 2;
+                std::vector<Id> children;
+                for (size_t k = 0; k < width; ++k) {
+                    const size_t at = rng.next_int(int(active.size()));
+                    children.push_back(active[at]);
+                    active.erase(active.begin() + at);
+                }
+                active.push_back(gene.add_internal(children, rng.next_int(3) ? SPECIATION : DUPLICATION));
+            }
+            gene.root = active[0];
+            gene.index();
+            genes.push_back(std::move(gene));
+        }
+        for (Intersection mode : {Intersection::I1, Intersection::I2}) {
+            const Observations observed = build_observations(genes, mode);
+            const ColourIndex index(observed, taxa);
+            GreedyTree tree(taxa);
+            std::vector<Id> active;
+            for (Id x = 0; x < taxa; ++x)
+                active.push_back(tree.leaf(x));
+            while (active.size() > 1) {
+                const size_t a = rng.next_int(int(active.size()));
+                const Id left = active[a];
+                active.erase(active.begin() + a);
+                const size_t b = rng.next_int(int(active.size()));
+                const Id right = active[b];
+                active.erase(active.begin() + b);
+                active.push_back(tree.joint(left, right));
+            }
+            tree.root = active[0];
+            tree.refresh();
+            ColourState<uint16_t> reference(index);
+            SharedColourState<uint16_t> split(index, 4, 0);
+            SharedColourState<uint32_t> serial(index, 8);
+            std::vector<Id> internal;
+            for (Id id : tree.postorder)
+                if (!tree.nodes[id].leaf())
+                    internal.push_back(id);
+            for (int step = 0; step < 200; ++step) {
+                // Disjoint groups: two children of a node and another subtree.
+                const Id v = internal[rng.next_int(int(internal.size()))];
+                const Id a = tree.nodes[v].left, b = tree.nodes[v].right;
+                Id c = tree.nodes[v].parent == none ? none
+                     : tree.nodes[tree.nodes[v].parent].left == v ? tree.nodes[tree.nodes[v].parent].right
+                                                                  : tree.nodes[tree.nodes[v].parent].left;
+                if (c == none)
+                    continue;
+                const bool swap = rng.next_int(2);
+                const Id x = swap ? b : a, y = swap ? a : b;
+                const GroupScores expected = reference.groups(tree, x, y, c);
+                assert(split.groups(tree, x, y, c) == expected);
+                assert(serial.groups(tree, x, y, c) == expected);
+                assert(split.groups(tree, c, x, y) == reference.groups(tree, c, x, y));
+            }
+        }
+    }
 }
 
 void check_group_matrices() {
@@ -320,7 +532,7 @@ int main() {
     Config workers;
     workers.threads = 32;
     assert(nni_worker_count(99, workers) == 1);
-    assert(nni_worker_count(100, workers) == 16);
+    assert(nni_worker_count(100, workers) == 32);
     workers.threads = 7;
     assert(nni_worker_count(2000, workers) == 7);
     Config gpu_budget;
@@ -328,11 +540,13 @@ int main() {
     assert(gpu_budget.gpu_occupancy == .75);
     check_deltas_and_colours();
     check_group_matrices();
+    check_parallel_group_matrices();
+    check_shared_colour_state();
     check_completion_streaming();
     check_parallel_group_trees();
     check_full_path(Intersection::I1);
     check_full_path(Intersection::I2);
-    std::cout << "S3 tests passed: insertion deltas, multicopy/polytomy colour scores, "
-                 "one-pass group matrices, completion-join admission, bounded streaming, "
+    std::cout << "S3 tests passed: insertion deltas, multicopy/polytomy colour scores (serial and shared state), "
+                 "one-pass and parallel group matrices, completion-join admission, bounded streaming, "
                  "parallel group UPGMA, observation reuse, >100-species rounds and thread determinism\n";
 }

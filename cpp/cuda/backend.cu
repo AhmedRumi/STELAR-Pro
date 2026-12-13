@@ -4,6 +4,7 @@
 // species once, regardless of the number of gene copies.
 #include "stelar/core.hpp"
 #include "stelar/sparse_placement.hpp"
+#include "stelar/dense_placement.hpp"
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -2680,6 +2681,7 @@ class CudaFocusImpl final : public CudaFocus {
     }
 };
 #include "placement.cuh"
+#include "dense_placement.cuh"
 } // namespace
 std::unique_ptr<CudaPlacement> make_cuda_placement(
     const PlacementIndexView &index, const std::vector<Id> &backbone,
@@ -2711,6 +2713,14 @@ std::unique_ptr<CudaPlacement> make_cuda_placement(
         log(cfg, std::string("CUDA aggregate placement unavailable; exact CPU placement: ") + e.what());
         return nullptr;
     }
+}
+std::unique_ptr<CudaPlacement> make_cuda_dense_placement(
+    const DenseForest &forest, const std::vector<Id> &backbone,
+    const std::vector<PlacementBranch> &branches, const std::vector<Id> &queries,
+    const Config &cfg) {
+    if (!cuda_available())
+        return nullptr;
+    return std::make_unique<CudaDensePlacement>(forest, backbone, branches, queries, cfg);
 }
 std::unique_ptr<CudaFocus> make_cuda_focus(const Observations &obs, size_t n, const Config &cfg) {
     if (!cuda_available())

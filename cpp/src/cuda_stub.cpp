@@ -1,4 +1,5 @@
 #include "stelar/core.hpp"
+#include "stelar/dense_placement.hpp"
 
 namespace stelar {
 bool cuda_available(std::string *reason) {
@@ -25,6 +26,11 @@ std::unique_ptr<CudaFocus> make_cuda_focus(const Observations &, size_t, const C
 std::unique_ptr<CudaPlacement> make_cuda_placement(
     const PlacementIndexView &, const std::vector<Id> &,
     const std::vector<PlacementBranch> &, const Config &) {
+    return nullptr;
+}
+std::unique_ptr<CudaPlacement> make_cuda_dense_placement(
+    const DenseForest &, const std::vector<Id> &, const std::vector<PlacementBranch> &,
+    const std::vector<Id> &, const Config &) {
     return nullptr;
 }
 } // namespace stelar
