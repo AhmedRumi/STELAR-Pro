@@ -1260,13 +1260,32 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
     PackedCompact packed(space.taxa, s2_s3);
     packed.candidates.reserve(ids.size());
     packed.parts.reserve(obs.partitions.size());
+    // Both layouts below are refused when their size exceeds half the budget,
+    // and both sizes only grow while packing. Give up as soon as neither can
+    // fit, instead of after packing every tree (one inverse row of n species
+    // per tree: about 100 GB of host memory for 100K species in S2).
+    const size_t limit = budget(cfg) / 2;
+    auto cannot_fit = [&] {
+        if (packed.bytes() <= limit)
+            return false;
+        if (!s2_s3 || !packed.previous.empty() || !packed.positions.empty())
+            return true; // only the compact layout remains
+        const size_t flat = multiply_size(multiply_size(packed.trees.size(), packed.taxa),
+                                          2 * sizeof(Id)) +
+            multiply_size(packed.candidates.size() + packed.parts.size(), sizeof(FlatBip));
+        return flat > limit;
+    };
     for (Id id : ids) {
         const auto &s = space.splits[id];
         packed.candidates.push_back(packed.bip(space.sets, s.left, s.right));
+        if (cannot_fit())
+            throw CudaMemoryError("compact I2 forest exceeds CUDA budget");
     }
     for (const auto &p : obs.partitions) {
         const CompactBip bip =
             packed.bip(obs.sets, obs.child_sets[p.offset], obs.child_sets[p.offset + 1]);
+        if (cannot_fit())
+            throw CudaMemoryError("compact I2 forest exceeds CUDA budget");
         // Two children of at most one leaf each (a cherry) hold no triplet.
         if (s2_s3 && bip.left_hi - bip.left_lo < 2 && bip.right_hi - bip.right_lo < 2)
             continue;
