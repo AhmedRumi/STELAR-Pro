@@ -1,6 +1,10 @@
 #include "stelar/core.hpp"
 #include "stelar/sparse_placement.hpp"
 #include "stelar/dense_placement.hpp"
+#include "stelar/compact.hpp"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include <array>
 #include <climits>
@@ -1001,7 +1005,34 @@ size_t attach_partition_groups(GreedyTree &tree,
 // once. Components are independent and run on all workers; each update adds
 // an integer-valued double far below 2^53, so the sums are exact and do not
 // depend on the order in which workers apply them.
-std::vector<Matrix> partition_matrices(const std::vector<Tree> &components,
+// DISCO components kept as trees (tests, probes): the read access that
+// partition_matrices and backbone_guides need, as CompactComponents offers it.
+struct TreeComponents {
+    const std::vector<Tree> &trees;
+    size_t size() const {
+        return trees.size();
+    }
+    const Tree &tree(size_t c, Tree &) const {
+        return trees[c];
+    }
+    void restricted(size_t c, const std::vector<int> &map, Tree &t) const {
+        t = restrict_tree(trees[c], map);
+        t.missing.clear();
+    }
+    void missing(size_t c, const std::vector<Id> &selected, const std::vector<int> &,
+                 Bits &out) const {
+        out.clear();
+        for (Id local = 0; local < selected.size(); ++local)
+            if (contains(trees[c].missing, selected[local])) {
+                if (out.size() <= local / 64)
+                    out.resize(local / 64 + 1, 0);
+                out[local / 64] |= uint64_t(1) << (local % 64);
+            }
+    }
+};
+
+template <class Components>
+std::vector<Matrix> partition_matrices(const Components &components,
                                        const std::vector<std::vector<Id>> &groups, size_t n,
                                        const Config &cfg) {
     std::vector<int> group_of(n, -1);
@@ -1036,9 +1067,10 @@ std::vector<Matrix> partition_matrices(const std::vector<Tree> &components,
         std::vector<Id> species;
         std::vector<uint32_t> gaps, stack, last(groups.size(), 0), total(groups.size(), 0), lo, hi;
         std::vector<Item> items;
+        Tree scratch;
         auto depth = [&](uint32_t gap) { return gaps[gap] >> 1; };
         for (size_t c; (c = next++) < components.size();) {
-            if (!dense_placement_detail::flatten(components[c], n, species, gaps))
+            if (!dense_placement_detail::flatten(components.tree(c, scratch), n, species, gaps))
                 throw std::runtime_error("S3 subset-local components must be binary");
             for (Id taxon : species)
                 if (group_of[taxon] >= 0)
@@ -1120,28 +1152,28 @@ std::vector<Matrix> partition_matrices(const std::vector<Tree> &components,
                  " disjoint groups, one leaf sweep per DISCO component");
     return matrices;
 }
+[[maybe_unused]] std::vector<Matrix> partition_matrices(const std::vector<Tree> &components,
+                                       const std::vector<std::vector<Id>> &groups, size_t n,
+                                       const Config &cfg) {
+    return partition_matrices(TreeComponents{components}, groups, n, cfg);
+}
 
-std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
-                                  const std::vector<Id> &selected, size_t global_taxa,
-                                  const Config &cfg, CandidateSpace *candidates = nullptr) {
+template <class Components>
+std::vector<Tree> backbone_guides(const Components &components, const std::vector<Id> &selected,
+                                  size_t global_taxa, const Config &cfg,
+                                  CandidateSpace *candidates = nullptr) {
     const size_t n = selected.size();
     std::vector<int> map(global_taxa, -1);
     for (Id i = 0; i < n; ++i)
         map[selected[i]] = static_cast<int>(i);
     std::vector<Tree> restricted(components.size());
     parallel_for(components.size(), cfg.threads, [&](size_t i) {
-        const Tree &source = components[i];
-        Tree tree = restrict_tree(source, map);
+        Tree tree;
+        components.restricted(i, map, tree);
         if (tree.root == none)
             return;
         tree.scoped = true;
-        tree.missing.clear();
-        for (Id local = 0; local < n; ++local)
-            if (contains(source.missing, selected[local])) {
-                if (tree.missing.size() <= local / 64)
-                    tree.missing.resize(local / 64 + 1, 0);
-                tree.missing[local / 64] |= uint64_t(1) << (local % 64);
-            }
+        components.missing(i, selected, map, tree.missing);
         if (tree.leaves.size() + cardinality(tree.missing) >= 3)
             restricted[i] = std::move(tree);
     });
@@ -1202,10 +1234,17 @@ std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
                  " completed duplication-scope components + UPGMA");
     return guides;
 }
+[[maybe_unused]] std::vector<Tree> backbone_guides(const std::vector<Tree> &components,
+                                  const std::vector<Id> &selected, size_t global_taxa,
+                                  const Config &cfg, CandidateSpace *candidates = nullptr) {
+    return backbone_guides(TreeComponents{components}, selected, global_taxa, cfg, candidates);
+}
 
-InferenceResult backbone_dp(const std::vector<Tree> &genes,
-                             const std::vector<Tree> &components, const Registry &registry,
-                             const std::vector<Id> &selected, const Config &cfg) {
+// Genes: the gene trees, or after the rounds' setup their compact form.
+template <class Genes>
+InferenceResult backbone_dp(const Genes &genes, const CompactComponents &components,
+                            const Registry &registry, const std::vector<Id> &selected,
+                            const Config &cfg) {
     auto start = std::chrono::steady_clock::now();
     Registry subset;
     for (Id taxon : selected)
@@ -1234,8 +1273,12 @@ InferenceResult backbone_dp(const std::vector<Tree> &genes,
 
 } // namespace
 
-std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &registry,
-                              const Config &cfg, Observations *shared_observations) {
+namespace {
+// owned: the caller's gene trees, released once the rounds' setup has read
+// them; the backbone restrictions then use their compact form.
+std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<Tree> *owned,
+                                   const Registry &registry, const Config &cfg,
+                                   Observations *shared_observations) {
     const size_t n = registry.size();
     if (n <= 100) {
         // The executable routes this case through S2's complete DP pipeline.
@@ -1247,8 +1290,10 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
     if (shared_observations &&
         shared_observations->sets.indexed() != (cfg.intersection == Intersection::I2))
         throw std::invalid_argument("S3 shared observations use a different intersection mode");
-    DiscoResult disco = decompose(genes, n, Scope::DUPLICATION, cfg);
-    if (disco.trees.empty())
+    // Each component as its species in leaf order and its shape bits; its
+    // missing species are read from its scope's leaf interval when needed.
+    CompactComponents disco = compact_disco(genes, n, Scope::DUPLICATION, "S3", cfg);
+    if (disco.size() == 0)
         throw std::runtime_error("S3 needs at least one DISCO component");
     Observations owned_observations(cfg.intersection);
     if (!shared_observations) {
@@ -1256,7 +1301,6 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
         owned_observations.sets.freeze();
     }
     const Observations &observed = shared_observations ? *shared_observations : owned_observations;
-    ColourIndex colour(observed, n);
     bool use_cuda = false;
     if (cfg.compute != Config::CPU) {
         std::string reason;
@@ -1264,7 +1308,7 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
         if (!use_cuda && cfg.gpu_strict)
             throw std::runtime_error(reason);
     }
-    log(cfg, "S3 subset-local duplication scope: " + std::to_string(disco.trees.size()) +
+    log(cfg, "S3 subset-local duplication scope: " + std::to_string(disco.size()) +
                  " observed components retained; aggregate triplet placements (" +
                  (use_cuda ? "CUDA" : "CPU") + ")");
     // Binary gene trees support placement tables built directly on the gene
@@ -1281,6 +1325,22 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
             log(cfg, "S3 dense placement needs binary gene trees; observation-based placement");
         s3_elapsed(cfg, "dense placement forest", start);
     }
+    CompactGenes compact_genes;
+    const bool compact = owned && CompactGenes::build(genes, disco.positions, compact_genes);
+    if (compact) {
+        const size_t families = genes.size();
+        std::vector<Tree>().swap(*owned);
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+        log(cfg, "S3 gene trees released after setup: " + std::to_string(families) +
+                     " families kept for backbone restriction as shape and event bits, " +
+                     std::to_string(compact_genes.bytes() >> 20) + " MiB");
+    } else if (owned)
+        log(cfg, "S3 gene trees kept: not all binary");
+    // Built after the release, so the gene trees and the colour index are
+    // never held together.
+    ColourIndex colour(observed, n);
     JavaRandom random(cfg.seed);
     std::vector<Tree> proposals;
     proposals.reserve(cfg.rounds);
@@ -1294,7 +1354,9 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
         std::vector<Id> selected(order.begin(), order.begin() + m);
         GreedyTree tree(n);
         {
-            InferenceResult inferred = backbone_dp(genes, disco.trees, registry, selected, cfg);
+            InferenceResult inferred =
+                compact ? backbone_dp(compact_genes, disco, registry, selected, cfg)
+                        : backbone_dp(genes, disco, registry, selected, cfg);
             tree.import(inferred.tree, selected);
         } // Release backbone trees, cluster tables, transitions and scoring buffers.
         std::vector<Id> edges = tree.preorder;
@@ -1398,7 +1460,7 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
         } // Placement states/device buffers have no readers during UPGMA or NNI.
         s3_elapsed(cfg, "fixed-backbone placements", start);
         start = std::chrono::steady_clock::now();
-        std::vector<Matrix> matrices = partition_matrices(disco.trees, groups, n, cfg);
+        std::vector<Matrix> matrices = partition_matrices(disco, groups, n, cfg);
         s3_elapsed(cfg, "partition matrix accumulation", start);
         start = std::chrono::steady_clock::now();
         const size_t nonempty = attach_partition_groups(tree, groups, edges, matrices, cfg);
@@ -1414,6 +1476,17 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &re
         proposals.push_back(tree.export_tree());
     }
     return proposals;
+}
+} // namespace
+
+std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &registry,
+                              const Config &cfg, Observations *shared_observations) {
+    return generate_s6_from(genes, nullptr, registry, cfg, shared_observations);
+}
+
+std::vector<Tree> generate_s6(std::vector<Tree> &&genes, const Registry &registry,
+                              const Config &cfg, Observations *shared_observations) {
+    return generate_s6_from(genes, &genes, registry, cfg, shared_observations);
 }
 
 } // namespace stelar

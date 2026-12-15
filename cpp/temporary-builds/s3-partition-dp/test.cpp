@@ -87,10 +87,11 @@ void check_groups(const Config &cfg) {
     auto gene = parse_newick("((((a,b)S,(a,c)S)D,d)S,(e,f)S)S;", registry);
     std::vector<Tree> genes{gene, gene};
     auto disco = decompose(genes, registry.size(), Scope::DUPLICATION, cfg);
+    auto compact = compact_disco(genes, registry.size(), Scope::DUPLICATION, "S3", cfg);
     const auto initial = newick(genes[0], registry, true);
     const auto component_initial = newick(disco.trees[0], registry, true);
     for (auto selected : std::vector<std::vector<Id>>{{0, 1, 2}, {2, 4, 0, 5}, {5, 4, 3, 2, 1, 0}}) {
-        auto observed = subset_triplet_dp(genes, disco.trees, registry, selected, cfg);
+        auto observed = subset_triplet_dp(genes, compact, registry, selected, cfg);
         auto expected = restricted_oracle(genes, disco.trees, registry, selected, cfg);
         Registry local;
         for (Id id : selected)
@@ -103,19 +104,20 @@ void check_groups(const Config &cfg) {
         GreedyTree attached(registry.size());
         Id old_root = attached.leaf(3);
         attached.root = old_root;
-        Id result = partition_triplet_dp(attached, genes, disco.trees, registry, selected, cfg);
+        Id result = partition_triplet_dp(attached, genes, compact, registry, selected, cfg);
         assert(attached.root == old_root);
         attached.root = result;
         attached.refresh();
         assert(attached.leaves.size() == selected.size());
     }
     std::vector<Tree> empty;
+    const CompactComponents no_components;
     std::vector<Id> selected{0, 1, 2};
-    auto zero = subset_triplet_dp(empty, empty, registry, selected, cfg);
+    auto zero = subset_triplet_dp(empty, no_components, registry, selected, cfg);
     assert(zero.score == 0 && zero.tree.binary() && zero.tree.leaves.size() == 3);
     GreedyTree tiny(registry.size());
-    Id one = partition_triplet_dp(tiny, empty, empty, registry, {2}, cfg);
-    Id two = partition_triplet_dp(tiny, empty, empty, registry, {4, 5}, cfg);
+    Id one = partition_triplet_dp(tiny, empty, no_components, registry, {2}, cfg);
+    Id two = partition_triplet_dp(tiny, empty, no_components, registry, {4, 5}, cfg);
     assert(tiny.nodes[one].taxon == 2);
     assert(tiny.nodes[two].left != none && tiny.nodes[two].right != none);
     assert(newick(genes[0], registry, true) == initial);
@@ -140,9 +142,9 @@ void check_prepartition(const Config &cfg) {
     genes.push_back(parse_newick("((" + balanced(0, 24) + "," + balanced(0, 16) + ")D," +
                                  balanced(24, 129) + ")S;", registry));
     auto expected = production_prepared_round(genes, registry, cfg);
-    auto disco = decompose(genes, registry.size(), Scope::DUPLICATION, cfg);
+    auto disco = compact_disco(genes, registry.size(), Scope::DUPLICATION, "S3", cfg);
     auto observed = build_observations(genes, cfg.intersection, cfg.threads);
-    auto inferred = subset_triplet_dp(genes, disco.trees, registry, expected.selected, cfg);
+    auto inferred = subset_triplet_dp(genes, disco, registry, expected.selected, cfg);
     GreedyTree tree(registry.size());
     tree.import(inferred.tree, expected.selected);
     assert(newick(tree.export_tree(), registry) == newick(expected.backbone, registry));
@@ -173,12 +175,15 @@ void check_prepartition(const Config &cfg) {
     Config parallel = serial;
     parallel.threads = 4;
     auto multi = generate_s6(genes, registry, parallel);
-    assert(single.size() == 2 && multi.size() == 2);
+    // the rvalue entry restricts compact gene trees for every partition DP
+    auto released = generate_s6(std::vector<Tree>(genes), registry, parallel);
+    assert(single.size() == 2 && multi.size() == 2 && released.size() == 2);
     for (size_t i = 0; i < single.size(); ++i) {
         assert(single[i].binary());
         assert(single[i].leaves.size() == registry.size());
         assert(cardinality(single[i].taxa()) == registry.size());
         assert(newick(single[i], registry) == newick(multi[i], registry));
+        assert(newick(single[i], registry) == newick(released[i], registry));
         assert(rescore(single[i], observed) == rescore(multi[i], observed));
     }
     if (cfg.compute == Config::GPU) {
@@ -207,6 +212,6 @@ int main(int argc, char **argv) {
     check_groups(cfg);
     check_prepartition(cfg);
     std::cout << "Partition-DP: restricted oracle, original-only evidence, completion joins, "
-                 "tiny/zero-evidence groups, input immutability, unchanged backbone/placements, "
+                 "tiny/zero-evidence groups, input immutability, unchanged backbone/placements, released gene trees, "
                  "1/4-worker determinism and CPU/GPU parity passed\n";
 }

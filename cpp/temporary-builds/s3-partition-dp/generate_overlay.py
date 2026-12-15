@@ -17,11 +17,11 @@ def replace_once(text, old, new):
 def generate():
     source = SOURCE.read_text()
     helper = (HERE / "partition_dp.inc").read_text()
-    source = replace_once(source, "\n} // namespace\n\nstd::vector<Tree> generate_s6(",
-                          "\n" + helper + "\n} // namespace\n\nstd::vector<Tree> generate_s6(")
+    source = replace_once(source, "\n} // namespace\n\nnamespace {\n// owned: the caller's gene trees",
+                          "\n" + helper + "\n} // namespace\n\nnamespace {\n// owned: the caller's gene trees")
     source = replace_once(
         source,
-        "        std::vector<Matrix> matrices = partition_matrices(disco.trees, groups, n, cfg);\n"
+        "        std::vector<Matrix> matrices = partition_matrices(disco, groups, n, cfg);\n"
         '        s3_elapsed(cfg, "partition matrix accumulation", start);\n'
         "        start = std::chrono::steady_clock::now();\n"
         "        const size_t nonempty = attach_partition_groups(tree, groups, edges, matrices, cfg);\n"
@@ -32,8 +32,9 @@ def generate():
         "            if (groups[i].empty())\n"
         "                continue;\n"
         "            ++nonempty;\n"
-        "            const Id partition = partition_triplet_dp(\n"
-        "                tree, genes, disco.trees, registry, groups[i], cfg);\n"
+        "            const Id partition =\n"
+        "                compact ? partition_triplet_dp(tree, compact_genes, disco, registry, groups[i], cfg)\n"
+        "                        : partition_triplet_dp(tree, genes, disco, registry, groups[i], cfg);\n"
         "            attach_partition(tree, edges[i], partition);\n"
         "        }")
     source = replace_once(source,

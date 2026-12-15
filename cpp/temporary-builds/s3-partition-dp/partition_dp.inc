@@ -2,8 +2,10 @@
 // partition. Observations always come from restricted ORIGINAL tagged genes.
 // Completion joins supply candidate splits, exactly as in production S2/S3;
 // their weight evidence remains the restricted original genes.
-InferenceResult subset_triplet_dp(const std::vector<Tree> &genes,
-                                  const std::vector<Tree> &components,
+// Genes: the gene trees, or their compact form once S3 has released them.
+template <class Genes>
+InferenceResult subset_triplet_dp(const Genes &genes,
+                                  const CompactComponents &components,
                                   const Registry &registry,
                                   const std::vector<Id> &selected,
                                   const Config &cfg) {
@@ -32,8 +34,9 @@ Id append_partition(GreedyTree &target, const Tree &source,
     return mapped.at(source.root);
 }
 
-Id partition_triplet_dp(GreedyTree &target, const std::vector<Tree> &genes,
-                        const std::vector<Tree> &components,
+template <class Genes>
+Id partition_triplet_dp(GreedyTree &target, const Genes &genes,
+                        const CompactComponents &components,
                         const Registry &registry, const std::vector<Id> &selected,
                         const Config &cfg) {
     if (selected.empty())

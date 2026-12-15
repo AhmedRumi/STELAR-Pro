@@ -850,6 +850,9 @@ int execute(Config cfg) {
     if (bounded_preprocessing) {
         stelar::preprocessing::run(cfg.input, tagged.path, cfg);
         preprocessing = tagged.path;
+        // STELAR_PRO_KEEP_TAGGED=<file>: a copy of the rooted/tagged gene trees.
+        if (const char *keep = std::getenv("STELAR_PRO_KEEP_TAGGED"); keep && *keep)
+            fs::copy_file(tagged.path, keep, fs::copy_options::overwrite_existing);
     } else if (!cfg.score_only && !cfg.option("--tagged-input")) {
         const char *py = std::getenv("STELAR_PRO_PYTHON");
         run_process({py ? py : "python3",
@@ -925,16 +928,21 @@ int execute(Config cfg) {
                          std::chrono::steady_clock::now() - started).count()) +
                      " s" + (cfg.mode == 3 ? "; shared by S3 guides and final DP" : ""));
     };
-    if (cfg.mode == 3)
+    // S2 builds them first as well, so that its candidates can release the
+    // gene trees as soon as the DISCO components exist.
+    if (cfg.mode == 3 || (cfg.mode == 2 && !cfg.exhaustive))
         prepare_observations();
     auto prep = std::chrono::steady_clock::now();
     CandidateSpace candidates(reg.size(), cfg.intersection);
     if (cfg.mode == 1) {
         candidates.add_trees(genes, true, cfg.threads);
-    } else if (cfg.mode == 2)
+    } else if (cfg.mode == 2 && original_observations)
+        add_s4_candidates(candidates, std::move(genes), reg, cfg);
+    else if (cfg.mode == 2)
         add_s4_candidates(candidates, genes, reg, cfg);
     else {
-        auto guides = generate_s6(genes, reg, cfg, original_observations.get());
+        // The final DP reads only the observations, so S3 may release the trees.
+        auto guides = generate_s6(std::move(genes), reg, cfg, original_observations.get());
         for (auto &t : guides)
             candidates.add_tree(t, false);
     }

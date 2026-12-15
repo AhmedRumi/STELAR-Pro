@@ -497,6 +497,8 @@ void check_full_path(Intersection mode) {
     auto observed = build_observations(genes, serial.intersection, parallel.threads);
     observed.sets.freeze();
     auto reused = generate_s6(genes, registry, parallel, &observed);
+    // the rvalue entry releases a copy of the trees after setup
+    auto released = generate_s6(std::vector<Tree>(genes), registry, parallel, &observed);
     Observations incompatible(serial.intersection == Intersection::I2 ? Intersection::I1
                                                                      : Intersection::I2);
     bool rejected = false;
@@ -514,6 +516,7 @@ void check_full_path(Intersection mode) {
         assert(newick(one[round], registry) == newick(three[round], registry));
         assert(newick(one[round], registry) == newick(sixteen[round], registry));
         assert(newick(one[round], registry) == newick(reused[round], registry));
+        assert(newick(one[round], registry) == newick(released[round], registry));
     }
     assert(newick(genes.front(), registry, true) == original);
     Config cross = serial;
@@ -523,6 +526,140 @@ void check_full_path(Intersection mode) {
     assert(recombined.size() == 1 && recombined[0].leaves.size() == registry.size());
 }
 } // namespace
+
+// species below node v (test helper)
+std::vector<Id> subtree_species(const Tree &t, Id v) {
+    std::vector<Id> out, stack{v};
+    while (!stack.empty()) {
+        Id u = stack.back();
+        stack.pop_back();
+        if (t.nodes[u].child == none)
+            out.push_back(t.nodes[u].taxon);
+        for (Id c = t.nodes[u].child; c != none; c = t.nodes[c].next)
+            stack.push_back(c);
+    }
+    return out;
+}
+size_t compact_trials = 0;
+
+// Compact DISCO components against decompose's trees: every component, its
+// missing species, the restriction to random backbones, the backbone
+// candidates and the partition matrices.
+void check_compact_components() {
+    JavaRandom rng(90210);
+    for (int trial = 0; trial < 40; ++trial) {
+        const size_t taxa = 6 + rng.next_int(40);
+        std::vector<Tree> genes;
+        for (int f = 0, families = 1 + rng.next_int(10); f < families; ++f) {
+            Tree gene;
+            std::vector<Id> active;
+            for (int i = 0, leaves = 4 + rng.next_int(int(3 * taxa)); i < leaves; ++i)
+                active.push_back(gene.add_leaf(Id(rng.next_int(int(taxa)))));
+            while (active.size() > 1) {
+                std::vector<Id> children;
+                for (size_t k = 0; k < 2; ++k) {
+                    const size_t at = rng.next_int(int(active.size()));
+                    children.push_back(active[at]);
+                    active.erase(active.begin() + at);
+                }
+                // a duplication wherever the two sides share a species (as
+                // tagging finds them), and now and then where they do not
+                std::set<Id> a, b;
+                for (Id leaf : subtree_species(gene, children[0]))
+                    a.insert(leaf);
+                for (Id leaf : subtree_species(gene, children[1]))
+                    b.insert(leaf);
+                bool shared = false;
+                for (Id x : a)
+                    shared = shared || b.count(x);
+                active.push_back(gene.add_internal(
+                    children, shared || rng.next_int(8) == 0 ? DUPLICATION : SPECIATION));
+            }
+            gene.root = active[0];
+            gene.index();
+            genes.push_back(std::move(gene));
+        }
+        ++compact_trials;
+        Config cfg;
+        cfg.quiet = true;
+        cfg.compute = Config::CPU;
+        cfg.threads = 1 + trial % 6;
+        const DiscoResult d = decompose(genes, taxa, Scope::DUPLICATION, cfg);
+        const CompactComponents c = compact_disco(genes, taxa, Scope::DUPLICATION, "test", cfg);
+        assert(c.size() == d.trees.size());
+        CompactGenes compact_genes;
+        assert(CompactGenes::build(genes, c.positions, compact_genes) &&
+               compact_genes.size() == genes.size());
+        std::vector<Id> all(taxa);
+        std::iota(all.begin(), all.end(), 0);
+        std::vector<int> identity(taxa);
+        std::iota(identity.begin(), identity.end(), 0);
+        Tree rebuilt;
+        for (size_t k = 0; k < c.size(); ++k) {
+            const Tree &t = d.trees[k];
+            c.tree(k, rebuilt);
+            assert(rebuilt.leaves == t.leaves && rebuilt.nodes.size() == t.nodes.size() &&
+                   rebuilt.root == t.root && rebuilt.scoped == t.scoped);
+            for (size_t i = 0; i < t.nodes.size(); ++i) {
+                const Node &x = rebuilt.nodes[i], &y = t.nodes[i];
+                assert(x.parent == y.parent && x.child == y.child && x.next == y.next &&
+                       x.taxon == y.taxon && x.lo == y.lo && x.hi == y.hi && x.event == y.event);
+            }
+            Bits missing;
+            c.missing(k, all, identity, missing);
+            assert(members(missing) == members(t.missing));
+        }
+        for (int backbone = 0; backbone < 4; ++backbone) {
+            std::vector<Id> selected = all;
+            rng.shuffle(selected);
+            selected.resize(3 + rng.next_int(int(taxa - 2)));
+            std::vector<int> map(taxa, -1);
+            for (Id i = 0; i < selected.size(); ++i)
+                map[selected[i]] = int(i);
+            for (size_t k = 0; k < c.size(); ++k) {
+                Tree expected = restrict_tree(d.trees[k], map), actual;
+                c.restricted(k, map, actual);
+                assert(actual.root == expected.root && actual.leaves == expected.leaves &&
+                       actual.nodes.size() == expected.nodes.size());
+                for (size_t i = 0; i < actual.nodes.size(); ++i) {
+                    const Node &x = actual.nodes[i], &y = expected.nodes[i];
+                    assert(x.parent == y.parent && x.child == y.child && x.next == y.next &&
+                           x.taxon == y.taxon && x.lo == y.lo && x.hi == y.hi && x.event == y.event);
+                }
+            }
+            const auto expected_genes = restrict_genes(genes, selected, taxa, cfg.threads);
+            const auto actual_genes = restrict_genes(compact_genes, selected, taxa, cfg.threads);
+            assert(actual_genes.size() == expected_genes.size());
+            for (size_t k = 0; k < actual_genes.size(); ++k) {
+                const Tree &actual = actual_genes[k], &expected = expected_genes[k];
+                assert(actual.root == expected.root && actual.leaves == expected.leaves &&
+                       actual.nodes.size() == expected.nodes.size() &&
+                       actual.scoped == expected.scoped && actual.missing == expected.missing);
+                for (size_t i = 0; i < actual.nodes.size(); ++i) {
+                    const Node &x = actual.nodes[i], &y = expected.nodes[i];
+                    assert(x.parent == y.parent && x.child == y.child && x.next == y.next &&
+                           x.taxon == y.taxon && x.lo == y.lo && x.hi == y.hi && x.event == y.event);
+                }
+            }
+            for (Intersection mode : {Intersection::I1, Intersection::I2}) {
+                cfg.intersection = mode;
+                CandidateSpace from_trees(selected.size(), mode), from_compact(selected.size(), mode);
+                backbone_guides(TreeComponents{d.trees}, selected, taxa, cfg, &from_trees);
+                backbone_guides(c, selected, taxa, cfg, &from_compact);
+                assert(candidate_splits(from_trees) == candidate_splits(from_compact));
+                assert(from_trees.eligible == from_compact.eligible);
+            }
+            std::vector<std::vector<Id>> groups(1 + rng.next_int(3));
+            for (Id taxon : selected)
+                groups[rng.next_int(int(groups.size()))].push_back(taxon);
+            const auto expected = partition_matrices(TreeComponents{d.trees}, groups, taxa, cfg);
+            const auto actual = partition_matrices(c, groups, taxa, cfg);
+            assert(actual.size() == expected.size());
+            for (size_t g = 0; g < groups.size(); ++g)
+                assert(actual[g].n == expected[g].n && actual[g].values == expected[g].values);
+        }
+    }
+}
 
 int main() {
     for (auto [n, expected] : std::vector<std::pair<size_t, int>>{
@@ -543,10 +680,20 @@ int main() {
     check_parallel_group_matrices();
     check_shared_colour_state();
     check_completion_streaming();
+    check_compact_components();
+    assert(compact_trials == 40);
+    {
+        Registry registry;
+        std::vector<Tree> genes{parse_newick("((a,b)S,(a,c,d)S)D;", registry)};
+        CompactGenes compact_genes;
+        assert(!CompactGenes::build(genes, LeafSpecies::of(genes), compact_genes));
+        genes = {parse_newick("((a,b)S,((a,c)S,d)S)D;", registry)};
+        assert(CompactGenes::build(genes, LeafSpecies::of(genes), compact_genes));
+    }
     check_parallel_group_trees();
     check_full_path(Intersection::I1);
     check_full_path(Intersection::I2);
     std::cout << "S3 tests passed: insertion deltas, multicopy/polytomy colour scores (serial and shared state), "
                  "one-pass and parallel group matrices, completion-join admission, bounded streaming, "
-                 "parallel group UPGMA, observation reuse, >100-species rounds and thread determinism\n";
+                 "parallel group UPGMA, compact DISCO components and gene trees, observation reuse, >100-species rounds and thread determinism\n";
 }

@@ -14,8 +14,9 @@ $(BUILD) bin:
 	mkdir -p $@
 $(BUILD)/%.o: src/%.cpp include/stelar/core.hpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
-$(BUILD)/s6.o: include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp
+$(BUILD)/s6.o: include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp include/stelar/compact.hpp
 $(BUILD)/main.o: include/stelar/preprocessing.hpp
+$(BUILD)/s4.o: include/stelar/compact.hpp
 $(BUILD)/cuda_stub.o: include/stelar/dense_placement.hpp
 $(BUILD)/test_preprocessing: test/test_preprocessing.cpp include/stelar/preprocessing.hpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $(filter-out include/stelar/preprocessing.hpp,$^) -o $@
@@ -34,11 +35,11 @@ $(BUILD)/test_indexed: test/test_indexed.cpp $(OBJECTS) $(BUILD)/cuda_stub.o | $
 $(BUILD)/test_indexed_cuda: test/test_indexed.cpp $(OBJECTS) $(BUILD)/cuda.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -c $< -o $(BUILD)/test_indexed_cuda.o
 	$(NVCC) -std=c++17 -Xcompiler=-pthread $(BUILD)/test_indexed_cuda.o $(OBJECTS) $(BUILD)/cuda.o -o $@
-$(BUILD)/test_s6: test/test_s6.cpp src/s6.cpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp $(filter-out $(BUILD)/s6.o,$(OBJECTS)) $(BUILD)/cuda_stub.o | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $(filter-out src/s6.cpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp,$^) -o $@
-$(BUILD)/test_placement: test/test_placement.cpp src/s6.cpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp $(filter-out $(BUILD)/s6.o,$(OBJECTS)) $(BUILD)/cuda_stub.o | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $(filter-out src/s6.cpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp,$^) -o $@
-$(BUILD)/test_placement_cuda: test/test_placement.cpp src/s6.cpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp $(filter-out $(BUILD)/s6.o,$(OBJECTS)) $(BUILD)/cuda.o | $(BUILD)
+$(BUILD)/test_s6: test/test_s6.cpp src/s6.cpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp include/stelar/compact.hpp $(filter-out $(BUILD)/s6.o,$(OBJECTS)) $(BUILD)/cuda_stub.o | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $(filter-out src/s6.cpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp include/stelar/compact.hpp,$^) -o $@
+$(BUILD)/test_placement: test/test_placement.cpp src/s6.cpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp include/stelar/compact.hpp $(filter-out $(BUILD)/s6.o,$(OBJECTS)) $(BUILD)/cuda_stub.o | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $(filter-out src/s6.cpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp include/stelar/compact.hpp,$^) -o $@
+$(BUILD)/test_placement_cuda: test/test_placement.cpp src/s6.cpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp include/stelar/compact.hpp $(filter-out $(BUILD)/s6.o,$(OBJECTS)) $(BUILD)/cuda.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -c $< -o $(BUILD)/test_placement_cuda.o
 	$(NVCC) -std=c++17 -Xcompiler=-pthread $(BUILD)/test_placement_cuda.o $(filter-out $(BUILD)/s6.o,$(OBJECTS)) $(BUILD)/cuda.o -o $@
 $(BUILD)/test_s2sim: test/test_s2sim.cpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)

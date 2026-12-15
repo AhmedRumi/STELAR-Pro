@@ -1,6 +1,7 @@
 #include "stelar/core.hpp"
 #include <cctype>
 #include <condition_variable>
+#include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <iostream>
@@ -497,8 +498,29 @@ std::vector<Tree> restrict_genes(const std::vector<Tree> &g, const std::vector<I
     return o;
 }
 void log(const Config &c, const std::string &s) {
-    if (!c.quiet && c.verbosity > 0)
+    if (c.quiet || c.verbosity <= 0)
+        return;
+    // STELAR_LOG_RSS=1: every line also shows the current and peak resident
+    // memory (VmRSS, VmHWM), to see which stage holds the memory.
+    static const bool rss = [] {
+        const char *v = std::getenv("STELAR_LOG_RSS");
+        return v && *v && std::string(v) != "0";
+    }();
+    if (!rss) {
         std::cerr << s << '\n';
+        return;
+    }
+    std::ifstream status("/proc/self/status");
+    std::string line, now = "?", peak = "?", swapped;
+    while (std::getline(status, line)) {
+        if (line.rfind("VmRSS:", 0) == 0)
+            now = std::to_string(std::stoull(line.substr(6)) >> 10);
+        else if (line.rfind("VmHWM:", 0) == 0)
+            peak = std::to_string(std::stoull(line.substr(6)) >> 10);
+        else if (line.rfind("VmSwap:", 0) == 0 && (std::stoull(line.substr(7)) >> 10) > 0)
+            swapped = ", " + std::to_string(std::stoull(line.substr(7)) >> 10) + " MiB in swap";
+    }
+    std::cerr << s << " [RSS " << now << " MiB, peak " << peak << " MiB" << swapped << "]\n";
 }
 namespace {
 thread_local bool in_pool_job = false;

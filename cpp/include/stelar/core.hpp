@@ -403,7 +403,13 @@ Tree upgma(SimilarityMatrix, const Config &);
 extern size_t upgma_split_rows;
 void add_s4_candidates(CandidateSpace &, const std::vector<Tree> &, const Registry &,
                        const Config &, Scope = Scope::LINEAGE);
+// The same, releasing the gene trees once the DISCO components are built.
+void add_s4_candidates(CandidateSpace &, std::vector<Tree> &&, const Registry &, const Config &,
+                       Scope = Scope::LINEAGE);
 std::vector<Tree> generate_s6(const std::vector<Tree> &, const Registry &, const Config &,
+                             Observations *shared_observations = nullptr);
+// The same, releasing the gene trees after the rounds' setup when all are binary.
+std::vector<Tree> generate_s6(std::vector<Tree> &&, const Registry &, const Config &,
                              Observations *shared_observations = nullptr);
 bool cuda_available(std::string *reason = nullptr);
 std::vector<Split> cuda_cross_candidates(const CandidateSpace &, const Config &);

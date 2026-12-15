@@ -11,7 +11,7 @@ PreparedRound production_prepared_round(const std::vector<Tree> &genes,
                                         const Registry &registry,
                                         const Config &cfg) {
     const size_t n = registry.size();
-    DiscoResult disco = decompose(genes, n, Scope::DUPLICATION, cfg);
+    CompactComponents disco = compact_disco(genes, n, Scope::DUPLICATION, "S3", cfg);
     Observations observed = build_observations(genes, cfg.intersection, cfg.threads);
     JavaRandom random(cfg.seed);
     std::vector<Id> order(n);
@@ -22,7 +22,7 @@ PreparedRound production_prepared_round(const std::vector<Tree> &genes,
                                            std::log(2.0) / 4.0)));
     PreparedRound result;
     result.selected.assign(order.begin(), order.begin() + m);
-    InferenceResult inferred = backbone_dp(genes, disco.trees, registry, result.selected, cfg);
+    InferenceResult inferred = backbone_dp(genes, disco, registry, result.selected, cfg);
     GreedyTree backbone(n);
     backbone.import(inferred.tree, result.selected);
     result.backbone = backbone.export_tree();

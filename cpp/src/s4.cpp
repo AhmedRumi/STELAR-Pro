@@ -1,4 +1,8 @@
 #include "stelar/core.hpp"
+#include "stelar/compact.hpp"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include <cmath>
 #include <condition_variable>
@@ -634,7 +638,57 @@ SimilarityMatrix similarity_matrix_reference(const std::vector<Tree> &trees, siz
     return result;
 }
 
-SimForest build_sim_forest(const std::vector<Tree> &trees, size_t n, int threads) {
+namespace {
+// Read access to DISCO components for the similarity forest, the completion
+// anchors and the completion: kept as trees, or compact (a component rebuilt
+// when it is read, its missing species taken from its scope interval).
+struct TreeSource {
+    const std::vector<Tree> &trees;
+    size_t size() const {
+        return trees.size();
+    }
+    size_t leaves(size_t c) const {
+        return trees[c].leaves.size();
+    }
+    const Tree &tree(size_t c, Tree &) const {
+        return trees[c];
+    }
+    Bits missing(size_t c) const {
+        return trees[c].missing;
+    }
+    const std::vector<Tree> *list() const {
+        return &trees;
+    }
+};
+struct CompactSource {
+    const CompactComponents &components;
+    std::vector<Id> all;
+    std::vector<int> identity;
+    CompactSource(const CompactComponents &c, size_t n) : components(c), all(n), identity(n) {
+        std::iota(all.begin(), all.end(), Id(0));
+        std::iota(identity.begin(), identity.end(), 0);
+    }
+    size_t size() const {
+        return components.size();
+    }
+    size_t leaves(size_t c) const {
+        return components.leaves(c);
+    }
+    const Tree &tree(size_t c, Tree &t) const {
+        return components.tree(c, t);
+    }
+    Bits missing(size_t c) const {
+        Bits out;
+        components.missing(c, all, identity, out);
+        return out;
+    }
+    const std::vector<Tree> *list() const {
+        return nullptr;
+    }
+};
+} // namespace
+
+template <class Source> SimForest sim_forest_from(const Source &trees, size_t n, int threads) {
     SimForest forest;
     forest.taxa = n;
     if (trees.size() >= none)
@@ -644,18 +698,18 @@ SimForest build_sim_forest(const std::vector<Tree> &trees, size_t n, int threads
     std::vector<Id> order;
     order.reserve(trees.size());
     for (size_t t = 0; t < trees.size(); ++t) {
-        if (trees[t].leaves.size() >= none)
+        if (trees.leaves(t) >= none)
             throw std::length_error("similarity tree has too many leaves");
-        if (trees[t].leaves.size() >= 3)
+        if (trees.leaves(t) >= 3)
             order.push_back(Id(t));
     }
     std::stable_sort(order.begin(), order.end(), [&](Id a, Id b) {
-        return trees[a].leaves.size() > trees[b].leaves.size();
+        return trees.leaves(a) > trees.leaves(b);
     });
     const size_t count = order.size();
     forest.offsets.assign(count + 1, 0);
     for (size_t c = 0; c < count; ++c) {
-        const uint64_t k = trees[order[c]].leaves.size();
+        const uint64_t k = trees.leaves(order[c]);
         forest.offsets[c + 1] = forest.offsets[c] + k;
         forest.pairs += k * (k - 1) / 2;
     }
@@ -670,7 +724,8 @@ SimForest build_sim_forest(const std::vector<Tree> &trees, size_t n, int threads
     forest.block_gaps.resize(forest.block_offsets.back());
     std::atomic<bool> invalid{false};
     parallel_for(count, threads, [&](size_t c) {
-        const Tree &tree = trees[order[c]];
+        thread_local Tree scratch;
+        const Tree &tree = trees.tree(order[c], scratch);
         const uint64_t base = forest.offsets[c];
         const size_t k = tree.leaves.size();
         for (size_t p = 0; p < k; ++p) {
@@ -747,6 +802,9 @@ SimForest build_sim_forest(const std::vector<Tree> &trees, size_t n, int threads
     largest *= copies;
     forest.bound = largest > UINT64_MAX ? UINT64_MAX : uint64_t(largest);
     return forest;
+}
+SimForest build_sim_forest(const std::vector<Tree> &trees, size_t n, int threads) {
+    return sim_forest_from(TreeSource{trees}, n, threads);
 }
 
 namespace {
@@ -882,17 +940,28 @@ SimilarityMatrix sim_forest_matrix(const SimForest &forest, const Config &cfg) {
     return result;
 }
 
-SimilarityMatrix similarity_matrix(const std::vector<Tree> &trees, size_t n, const Config &cfg,
-                                   bool allow_gpu) {
+// similarity_matrix_reference on any source (components rebuilt as trees)
+template <class Source>
+SimilarityMatrix reference_from(const Source &trees, size_t n, const Config &cfg) {
+    if (const std::vector<Tree> *list = trees.list())
+        return similarity_matrix_reference(*list, n, cfg);
+    std::vector<Tree> all(trees.size());
+    for (size_t c = 0; c < all.size(); ++c)
+        trees.tree(c, all[c]);
+    return similarity_matrix_reference(all, n, cfg);
+}
+template <class Source>
+SimilarityMatrix similarity_from(const Source &trees, size_t n, const Config &cfg,
+                                 bool allow_gpu) {
     sim_stats = SimStats();
     const auto started = std::chrono::steady_clock::now();
     auto since = [&] {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     };
-    SimForest forest = build_sim_forest(trees, n, cfg.threads);
+    SimForest forest = sim_forest_from(trees, n, cfg.threads);
     if (!forest.exact()) {
         forest = SimForest();
-        SimilarityMatrix result = similarity_matrix_reference(trees, n, cfg);
+        SimilarityMatrix result = reference_from(trees, n, cfg);
         sim_stats.seconds = since();
         return result;
     }
@@ -922,11 +991,15 @@ SimilarityMatrix similarity_matrix(const std::vector<Tree> &trees, size_t n, con
             log(cfg, "CUDA triplet similarity unavailable for this input; using CPU");
             // A CUDA attempt reorders the occurrences and releases the trees.
             forest = SimForest();
-            forest = build_sim_forest(trees, n, cfg.threads);
+            forest = sim_forest_from(trees, n, cfg.threads);
         } else if (cfg.gpu_strict)
             throw std::runtime_error("CUDA triplet similarity unavailable: " + reason);
     }
     return finish(sim_forest_matrix(forest, cfg));
+}
+SimilarityMatrix similarity_matrix(const std::vector<Tree> &trees, size_t n, const Config &cfg,
+                                   bool allow_gpu) {
+    return similarity_from(TreeSource{trees}, n, cfg, allow_gpu);
 }
 
 namespace {
@@ -1120,18 +1193,21 @@ Id nearest_present(const NearestLists &lists, const SimilarityMatrix &matrix, Id
 }
 
 namespace {
-std::vector<std::vector<Id>> anchors_of(const std::vector<Tree> &trees,
-                                        const SimilarityMatrix &matrix, bool scoped,
-                                        const Config &cfg, CompletionStats *stats,
+template <class Source>
+std::vector<std::vector<Id>> anchors_of(const Source &trees, const SimilarityMatrix &matrix,
+                                        bool scoped, const Config &cfg, CompletionStats *stats,
                                         const NearestLists *given, size_t width) {
     const size_t n = matrix.n, count = trees.size();
-    auto missing_of = [&](const Tree &tree) {
-        return scoped ? tree.missing : set_difference(full_set(n), tree.taxa());
+    auto missing_of = [&](size_t c, const Tree &tree) {
+        return scoped ? trees.missing(c) : set_difference(full_set(n), tree.taxa());
     };
     std::vector<std::vector<Id>> anchors(count);
     std::vector<uint8_t> open(count, 0);
-    parallel_for(count, cfg.threads,
-                 [&](size_t c) { open[c] = cardinality(missing_of(trees[c])) ? 1 : 0; });
+    parallel_for(count, cfg.threads, [&](size_t c) {
+        thread_local Tree scratch;
+        const Tree &tree = scoped ? scratch : trees.tree(c, scratch);
+        open[c] = cardinality(missing_of(c, tree)) ? 1 : 0;
+    });
     std::vector<Id> incomplete;
     for (size_t c = 0; c < count; ++c)
         if (open[c])
@@ -1153,8 +1229,9 @@ std::vector<std::vector<Id>> anchors_of(const std::vector<Tree> &trees,
         thread_local std::vector<Id> held;
         present.resize(n, 0);
         held.clear();
-        const Tree &tree = trees[incomplete[at]];
-        const Bits missing = missing_of(tree);
+        thread_local Tree scratch;
+        const Tree &tree = trees.tree(incomplete[at], scratch);
+        const Bits missing = missing_of(incomplete[at], tree);
         struct Reset {
             std::vector<uint8_t> &present;
             std::vector<Id> &held;
@@ -1215,14 +1292,14 @@ std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &trees,
                                                 const SimilarityMatrix &matrix, bool scoped,
                                                 const Config &cfg, CompletionStats *stats,
                                                 size_t width) {
-    return anchors_of(trees, matrix, scoped, cfg, stats, nullptr, width);
+    return anchors_of(TreeSource{trees}, matrix, scoped, cfg, stats, nullptr, width);
 }
 
 std::vector<std::vector<Id>> completion_anchors(const std::vector<Tree> &trees,
                                                 const SimilarityMatrix &matrix,
                                                 const NearestLists &lists, bool scoped,
                                                 const Config &cfg, CompletionStats *stats) {
-    return anchors_of(trees, matrix, scoped, cfg, stats, &lists, lists.width);
+    return anchors_of(TreeSource{trees}, matrix, scoped, cfg, stats, &lists, lists.width);
 }
 
 // Nearest species kept per species for the completion anchors: any width
@@ -1556,37 +1633,29 @@ Tree upgma(SimilarityMatrix matrix, const Config &cfg) {
     return tree;
 }
 
-void add_s4_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
-                       const Registry &registry, const Config &cfg, Scope requested_scope) {
-    if (cfg.exhaustive)
-        candidates.add_trees(genes, true, cfg.threads);
-    const Scope scope = cfg.exhaustive ? Scope::GLOBAL : requested_scope;
-    auto clock = std::chrono::steady_clock::now();
+namespace {
+// The S2 candidates of DISCO components read through `source` (TreeSource
+// or CompactSource): similarity, completion anchors, UPGMA, then completion
+// and insertion in batches, each component a tree only inside its batch.
+template <class Source>
+void add_components(CandidateSpace &candidates, const Source &source, const Registry &registry,
+                    const Config &cfg, Scope scope, double disco_seconds,
+                    std::chrono::steady_clock::time_point clock) {
     auto lap = [&] {
         const auto now = std::chrono::steady_clock::now();
         const double seconds = std::chrono::duration<double>(now - clock).count();
         clock = now;
         return seconds;
     };
-    auto disco = decompose(genes, registry.size(), scope, cfg);
-    const double disco_seconds = lap();
-    if (disco.trees.empty()) {
-        if (!cfg.dump_completed.empty()) {
-            std::ofstream empty(cfg.dump_completed);
-            if (!empty)
-                throw std::runtime_error("cannot open completed-tree dump: " + cfg.dump_completed);
-        }
-        log(cfg, "No DISCO component has four leaves; completion/UPGMA skipped");
-        return;
-    }
+    const bool scoped = scope != Scope::GLOBAL;
     // The packed half matrix is the only n x n table: the anchors of the
     // completion are chosen from it before UPGMA consumes it in place.
-    auto matrix = similarity_matrix(disco.trees, registry.size(), cfg);
+    auto matrix = similarity_from(source, registry.size(), cfg, true);
     const double matrix_seconds = lap();
     log(cfg, sim_stats.summary());
     CompletionStats completion;
-    auto anchors = completion_anchors(disco.trees, matrix, scope != Scope::GLOBAL, cfg,
-                                      &completion, completion_list_width());
+    auto anchors = anchors_of(source, matrix, scoped, cfg, &completion, nullptr,
+                              completion_list_width());
     const double anchor_seconds = lap();
     if (completion.trees) {
         std::ostringstream line;
@@ -1611,10 +1680,20 @@ void add_s4_candidates(CandidateSpace &candidates, const std::vector<Tree> &gene
     size_t inserted = 0, excluded = 0, complete = 0;
     double complete_seconds = 0, insert_seconds = 0;
     const size_t before = candidates.sets.records.size();
-    for (size_t from = 0; from < disco.trees.size(); from += batch_size) {
-        const size_t count = std::min(batch_size, disco.trees.size() - from);
+    std::vector<Tree> batch;
+    for (size_t from = 0; from < source.size(); from += batch_size) {
+        const size_t count = std::min(batch_size, source.size() - from);
+        batch.assign(count, Tree{});
+        parallel_for(count, cfg.threads, [&](size_t i) {
+            Tree &tree = batch[i];
+            const Tree &read = source.tree(from + i, tree);
+            if (&read != &tree)
+                tree = read;
+            if (scoped)
+                tree.missing = source.missing(from + i);
+        });
         for (size_t i = 0; i < count; ++i) {
-            const auto &tree = disco.trees[from + i];
+            const auto &tree = batch[i];
             const size_t missing = scope == Scope::GLOBAL ? registry.size() - tree.leaves.size()
                                                           : cardinality(tree.missing);
             inserted += missing;
@@ -1623,23 +1702,21 @@ void add_s4_candidates(CandidateSpace &candidates, const std::vector<Tree> &gene
         }
         lap();
         parallel_for(count, cfg.threads, [&](size_t i) {
-            complete_tree_anchored(disco.trees[from + i], anchors[from + i], registry.size(),
-                                   scope != Scope::GLOBAL);
+            complete_tree_anchored(batch[i], anchors[from + i], registry.size(), scoped);
             std::vector<Id>().swap(anchors[from + i]);
         });
         complete_seconds += lap();
-        candidates.add_trees(disco.trees, false, cfg.threads, from, from + count);
-        for (size_t i = 0; i < count; ++i) {
-            auto &tree = disco.trees[from + i];
-            if (dump)
-                dump << newick(tree, registry) << '\n';
-            // Completed topology dies here. I1 retains interned masks; I2
-            // retains only shared compact order/occurrence indexes needed by
-            // novel tuples, never this node graph or a global-sized index.
-            tree = Tree{};
-        }
+        candidates.add_trees(batch, false, cfg.threads, 0, count);
+        if (dump)
+            for (size_t i = 0; i < count; ++i)
+                dump << newick(batch[i], registry) << '\n';
+        // Completed topologies die here. I1 retains interned masks; I2
+        // retains only shared compact order/occurrence indexes needed by
+        // novel tuples, never these node graphs or a global-sized index.
+        batch.clear();
         insert_seconds += lap();
     }
+    std::vector<Tree>().swap(batch);
     const size_t after_disco = candidates.sets.records.size();
     candidates.add_tree(guide, false);
     insert_seconds += lap();
@@ -1656,6 +1733,60 @@ void add_s4_candidates(CandidateSpace &candidates, const std::vector<Tree> &gene
            << upgma_seconds << " s, completion " << complete_seconds
            << " s, candidate insertion " << insert_seconds << " s";
     log(cfg, stages.str());
+}
+
+void no_components(const Config &cfg) {
+    if (!cfg.dump_completed.empty()) {
+        std::ofstream empty(cfg.dump_completed);
+        if (!empty)
+            throw std::runtime_error("cannot open completed-tree dump: " + cfg.dump_completed);
+    }
+    log(cfg, "No DISCO component has four leaves; completion/UPGMA skipped");
+}
+
+void s4_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
+                   std::vector<Tree> *owned, const Registry &registry, const Config &cfg,
+                   Scope requested_scope) {
+    if (cfg.exhaustive)
+        candidates.add_trees(genes, true, cfg.threads);
+    const Scope scope = cfg.exhaustive ? Scope::GLOBAL : requested_scope;
+    auto clock = std::chrono::steady_clock::now();
+    auto seconds = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - clock).count();
+    };
+    if (scope == Scope::GLOBAL) {
+        auto disco = decompose(genes, registry.size(), scope, cfg);
+        const double disco_seconds = seconds();
+        if (disco.trees.empty())
+            return no_components(cfg);
+        add_components(candidates, TreeSource{disco.trees}, registry, cfg, scope, disco_seconds,
+                       std::chrono::steady_clock::now());
+        return;
+    }
+    // Each component as its species in leaf order and its shape bits; its
+    // missing species are read from its scope's leaf interval when needed.
+    CompactComponents components = compact_disco(genes, registry.size(), scope, "S2", cfg);
+    if (owned) {
+        std::vector<Tree>().swap(*owned); // the gene trees are not read again
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    }
+    const double disco_seconds = seconds();
+    if (components.size() == 0)
+        return no_components(cfg);
+    add_components(candidates, CompactSource(components, registry.size()), registry, cfg, scope,
+                   disco_seconds, std::chrono::steady_clock::now());
+}
+} // namespace
+
+void add_s4_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
+                       const Registry &registry, const Config &cfg, Scope requested_scope) {
+    s4_candidates(candidates, genes, nullptr, registry, cfg, requested_scope);
+}
+void add_s4_candidates(CandidateSpace &candidates, std::vector<Tree> &&genes,
+                       const Registry &registry, const Config &cfg, Scope requested_scope) {
+    s4_candidates(candidates, genes, &genes, registry, cfg, requested_scope);
 }
 
 } // namespace stelar

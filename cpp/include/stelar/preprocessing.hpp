@@ -200,17 +200,32 @@ struct RootTagFamily {
         int score = -1;
         double length = 0;
         bool duplication = false;
-        Bits species;
     };
+    // The three directed nodes of an input node: below it and outside each child.
+    struct Three { Id a = none, b = none, c = none; };
+    // STELAR_PRO_BITSET_TAGGER=1 scores every direction with species sets
+    // (O(leaves^2 / 64) per tree); STELAR_PRO_VERIFY_TAGGER=1 runs both and
+    // compares every score and duplication flag.
+    enum class Scorer { COUNTS, BITSETS, VERIFY };
+    static Scorer scorer() {
+        static const Scorer chosen = [] {
+            auto on = [](const char *name) {
+                const char *v = std::getenv(name);
+                return v && *v && std::string(v) != "0";
+            };
+            return on("STELAR_PRO_VERIFY_TAGGER") ? Scorer::VERIFY
+                 : on("STELAR_PRO_BITSET_TAGGER") ? Scorer::BITSETS : Scorer::COUNTS;
+        }();
+        return chosen;
+    }
     std::vector<Node> nodes;
     std::vector<Id> roots;
     std::vector<std::string> labels;
     size_t parse_draws = 0;
-    explicit RootTagFamily(Family family) {
+    explicit RootTagFamily(Family family, Scorer how = scorer()) {
         if (family.items[family.root].left == SIZE_MAX)
             throw std::invalid_argument("Root/tag requires an internal gene-tree root");
         Registry reg;
-        struct Three { Id a = none, b = none, c = none; };
         std::vector<Three> map(family.items.size());
         auto length = [](const std::string &suffix) {
             size_t colon = suffix.find(':');
@@ -242,7 +257,6 @@ struct RootTagFamily {
                 nodes.back().label = taxon;
                 nodes.back().score = 0;
                 nodes.back().length = length(suffix);
-                nodes.back().species = singleton(taxon);
                 map[i].a = id;
             } else {
                 ++parse_draws; // ASTER's rand()%1 while parsing each binary node.
@@ -275,6 +289,137 @@ struct RootTagFamily {
         nodes[root].right = b.a;
         roots.push_back(root);
         labels = std::move(reg.names);
+        if (how == Scorer::BITSETS) {
+            score_with_bitsets();
+            return;
+        }
+        score_with_counts(family, order, map);
+        if (how == Scorer::VERIFY) {
+            std::vector<std::pair<int, bool>> counted(nodes.size());
+            for (size_t i = 0; i < nodes.size(); ++i)
+                counted[i] = {nodes[i].score, nodes[i].duplication};
+            score_with_bitsets();
+            for (size_t i = 0; i < nodes.size(); ++i)
+                if (counted[i] != std::make_pair(nodes[i].score, nodes[i].duplication))
+                    throw std::logic_error("Root/tag: distinct-species scores differ from species sets");
+        }
+    }
+    // Every directed node is a clade whose children are two disjoint clades
+    // with d0 and d1 distinct species and d in their union: it is a
+    // duplication iff d0 + d1 > d and then scores 1 + [d > d0] + [d > d1]
+    // more than its children together.
+    static int own_score(int d0, int d1, int d) {
+        return d0 + d1 > d ? 1 + (d > d0) + (d > d1) : 0;
+    }
+    // Scores from distinct-species counts, O(leaves) per tree. On the rooted
+    // input tree, in left-to-right postorder:
+    //   dist(x) distinct species under x: its leaves minus one at the LCA of
+    //           every two consecutive copies of a species in leaf order;
+    //   full(x) species with every copy under x: one at the LCA of the first
+    //           and last copy of each species,
+    // so S - full(x) species lie outside x (S the tree's species). The score
+    // of the clade below x (down) is summed up the tree, the clade outside x
+    // (up) down the tree, and the rooting on the edge above x combines both.
+    void score_with_counts(const Family &family, const std::vector<size_t> &order,
+                           const std::vector<Three> &map) {
+        constexpr uint32_t no = UINT32_MAX;
+        const uint32_t m = uint32_t(order.size()), top = m - 1;
+        std::vector<uint32_t> at(family.items.size()), parent(m, no), left(m, no), right(m, no);
+        for (uint32_t k = 0; k < m; ++k)
+            at[order[k]] = k;
+        for (uint32_t k = 0; k < m; ++k) {
+            const auto &item = family.items[order[k]];
+            if (item.left == SIZE_MAX)
+                continue;
+            left[k] = at[item.left], right[k] = at[item.right];
+            parent[left[k]] = parent[right[k]] = k;
+        }
+        const uint32_t S = uint32_t(labels.size());
+        std::vector<uint32_t> seen(S, no), first(S, no), last(S, no), dsu(m), label(m);
+        std::vector<int> dist(m, 0), full(m, 0), down(m, 0), up(m, 0);
+        auto taxon = [&](uint32_t k) { return nodes[map[order[k]].a].label; };
+        for (uint32_t k = 0; k < m; ++k) {
+            dsu[k] = label[k] = k;
+            if (left[k] == no) {
+                const Id s = taxon(k);
+                if (first[s] == no)
+                    first[s] = k;
+                last[s] = k;
+            }
+        }
+        auto find = [&](uint32_t x) {
+            while (dsu[x] != x)
+                x = dsu[x] = dsu[dsu[x]];
+            return x;
+        };
+        // Offline LCAs: a finished node joins its parent's set, so the set of
+        // an earlier leaf is labelled with its lowest unfinished ancestor.
+        for (uint32_t k = 0; k < m; ++k) {
+            if (left[k] == no) {
+                const Id s = taxon(k);
+                ++dist[k];
+                if (seen[s] != no)
+                    --dist[label[find(seen[s])]];
+                seen[s] = k;
+                if (last[s] == k)
+                    ++full[first[s] == k ? k : label[find(first[s])]];
+            } else {
+                const uint32_t l = left[k], r = right[k];
+                dist[k] += dist[l] + dist[r];
+                full[k] += full[l] + full[r];
+                down[k] = down[l] + down[r] + own_score(dist[l], dist[r], dist[k]);
+            }
+            if (k != top) {
+                const uint32_t a = find(k), b = find(parent[k]);
+                dsu[a] = b;
+                label[b] = parent[k];
+            }
+        }
+        const int all = int(S);
+        const uint32_t A = left[top], B = right[top];
+        up[A] = down[B], up[B] = down[A];
+        for (uint32_t k = top; k-- > 0;) {
+            if (left[k] == no)
+                continue;
+            const uint32_t l = left[k], r = right[k];
+            const int uk = all - full[k], ul = all - full[l], ur = all - full[r];
+            up[r] = down[l] + up[k] + own_score(dist[l], uk, ur);
+            up[l] = down[r] + up[k] + own_score(dist[r], uk, ul);
+        }
+        auto set = [&](Id id, int score, bool duplication) {
+            nodes[id].score = score;
+            nodes[id].duplication = duplication;
+        };
+        // The rooting on the edge above x: the clades below and outside x.
+        auto rooting = [&](Id id, uint32_t x) {
+            const int out = all - full[x];
+            set(id, down[x] + up[x] + own_score(dist[x], out, all), dist[x] + out > all);
+        };
+        for (uint32_t k = 0; k < top; ++k) {
+            if (left[k] == no)
+                continue;
+            const uint32_t l = left[k], r = right[k];
+            const Id u = map[order[k]].a;
+            const int uk = all - full[k];
+            set(u, down[k], dist[l] + dist[r] > dist[k]);         // below k
+            set(u + 1, up[r], dist[l] + uk > all - full[r]);       // outside r
+            set(u + 2, up[l], dist[r] + uk > all - full[l]);       // outside l
+            rooting(u + 3, l);
+            rooting(u + 4, r);
+        }
+        set(nodes.size() - 1, down[A] + down[B] + own_score(dist[A], dist[B], all),
+            dist[A] + dist[B] > all);
+    }
+    // The species-set scorer: every directed node's species as a bitset.
+    void score_with_bitsets() {
+        std::vector<Bits> species(nodes.size());
+        for (size_t i = 0; i < nodes.size(); ++i)
+            if (nodes[i].left == none) {
+                nodes[i].score = 0;
+                nodes[i].duplication = false;
+                species[i] = singleton(nodes[i].label);
+            } else
+                nodes[i].score = -1;
         for (Id candidate : roots) {
             std::vector<Id> stack{candidate};
             while (!stack.empty()) {
@@ -284,22 +429,22 @@ struct RootTagFamily {
                 if (nodes[node.left].score == -1) { stack.push_back(node.left); continue; }
                 if (nodes[node.right].score == -1) { stack.push_back(node.right); continue; }
                 const auto &left = nodes[node.left], &right = nodes[node.right];
-                node.species = set_union(left.species, right.species);
+                const Bits &ls = species[node.left], &rs = species[node.right];
+                species[id] = set_union(ls, rs);
                 node.score = left.score + right.score;
-                node.duplication = intersection_size(left.species, right.species) != 0;
+                node.duplication = intersection_size(ls, rs) != 0;
                 if (node.duplication) {
                     ++node.score;
-                    if (node.species != left.species) ++node.score;
-                    if (node.species != right.species) ++node.score;
+                    if (species[id] != ls) ++node.score;
+                    if (species[id] != rs) ++node.score;
                 }
                 stack.pop_back();
             }
         }
-        // Only scalar scores/events and the topology are needed by ordered
-        // tie selection / serialization; discard all per-direction species sets.
-        for (auto &node : nodes) Bits().swap(node.species);
     }
-    template<class Random> std::string tagged(Random &random) const {
+    // The draws of one family, in input order: one per binary node while
+    // parsing, then one per tie with the best rooting so far.
+    template<class Random> Id select(Random &random) const {
         for (size_t i = 0; i < parse_draws; ++i) random();
         int best = 999999, ties = 0;
         Id selected = none;
@@ -312,6 +457,12 @@ struct RootTagFamily {
             if (score < best) { best = score; selected = id; ties = 1; }
         }
         if (selected == none) throw std::runtime_error("No valid rooting");
+        return selected;
+    }
+    template<class Random> std::string tagged(Random &random) const {
+        return text(select(random));
+    }
+    std::string text(Id selected) const {
         struct Task { Id id; unsigned depth; int stage; };
         std::vector<Task> stack{{selected, 0, 0}};
         std::string result;
@@ -345,6 +496,9 @@ inline int worker_limit(int requested) {
 }
 
 inline constexpr size_t family_work_admission_bytes = 256ULL << 20;
+// With distinct-species counts a family's work memory is linear in its size
+// (about 0.5 KB per leaf), so a batch admits many large families at once.
+inline constexpr size_t counted_family_work_admission_bytes = 2ULL << 30;
 
 inline void run(const std::string &input, const std::string &output, const Config &cfg) {
     auto start = std::chrono::steady_clock::now();
@@ -358,7 +512,8 @@ inline void run(const std::string &input, const std::string &output, const Confi
     if (initstate_r(233, seed.data(), seed.size(), &state))
         throw std::runtime_error("Cannot initialize root/tag RNG");
     auto random = [&]() { int32_t value; random_r(&state, &value); return value; };
-    constexpr size_t quota = family_work_admission_bytes;
+    const bool bitsets = RootTagFamily::scorer() != RootTagFamily::Scorer::COUNTS;
+    const size_t quota = bitsets ? family_work_admission_bytes : counted_family_work_admission_bytes;
     const int workers = worker_limit(cfg.threads);
     std::string pending;
     size_t families = 0, peak_estimate = 0, peak_parallel_families = 0;
@@ -373,8 +528,10 @@ inline void run(const std::string &input, const std::string &output, const Confi
                 pending.clear(); ended = true; break;
             }
             size_t leaves = 1 + std::count(pending.begin(), pending.end(), ',');
-            long double bound = 2.L * pending.size() +
-                6.L * leaves * (sizeof(RootTagFamily::Node) + 8.L * ((leaves + 63) / 64) + 64);
+            long double bound = bitsets
+                ? 2.L * pending.size() +
+                      6.L * leaves * (sizeof(RootTagFamily::Node) + 8.L * ((leaves + 63) / 64) + 64)
+                : 3.L * pending.size() + 512.L * leaves;
             size_t bytes = bound >= SIZE_MAX ? SIZE_MAX : size_t(bound);
             if (!batch.empty() && bytes > quota - std::min(estimate, quota)) break;
             batch.push_back(std::move(pending)); pending.clear();
@@ -389,9 +546,19 @@ inline void run(const std::string &input, const std::string &output, const Confi
         parallel_for(batch.size(), workers, [&](size_t i) {
             tagged[i] = std::make_unique<RootTagFamily>(Family(std::move(batch[i])));
         });
-        for (auto &family : tagged) {
-            out << family->tagged(random);
-            family.reset();
+        // The draws run through the whole input in order. Printing a chosen
+        // rooting draws nothing, so the families are printed in parallel.
+        std::vector<Id> selected(tagged.size());
+        for (size_t i = 0; i < tagged.size(); ++i)
+            selected[i] = tagged[i]->select(random);
+        std::vector<std::string> text(tagged.size());
+        parallel_for(tagged.size(), workers, [&](size_t i) {
+            text[i] = tagged[i]->text(selected[i]);
+            tagged[i].reset();
+        });
+        for (auto &t : text) {
+            out << t;
+            std::string().swap(t);
             ++families;
         }
     }
@@ -408,7 +575,11 @@ inline void run(const std::string &input, const std::string &output, const Confi
         std::to_string(workers) + " workers; " + std::to_string(quota >> 20) +
         " MiB family-work admission budget "
         "(oversized families alone); peak admitted estimate " + std::to_string(peak_estimate) +
-        " bytes; peak admitted parallel families " + std::to_string(peak_parallel_families));
+        " bytes; peak admitted parallel families " + std::to_string(peak_parallel_families) +
+        "; rooting scores from " +
+        (RootTagFamily::scorer() == RootTagFamily::Scorer::COUNTS ? "distinct-species counts"
+         : RootTagFamily::scorer() == RootTagFamily::Scorer::BITSETS ? "species sets"
+         : "distinct-species counts, verified against species sets"));
     log(cfg, "Gene preprocessing (resolution + rooting/tagging): " + std::to_string(seconds) + " s");
 }
 } // namespace stelar::preprocessing
