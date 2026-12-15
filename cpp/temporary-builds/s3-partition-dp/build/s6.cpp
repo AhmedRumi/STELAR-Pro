@@ -1,4 +1,4 @@
-// Generated temporary overlay of s6.cpp SHA256 bc3251498abc8fbe6533547d11d2462200917564c6cf93831d44a94345655d6e
+// Generated temporary overlay of s6.cpp SHA256 38affeb6f5591e90b943590101b13a63e5123d900cb3f0aa668d24db9c706ddc
 #include "stelar/core.hpp"
 #include "stelar/sparse_placement.hpp"
 #include "stelar/dense_placement.hpp"
@@ -251,13 +251,63 @@ std::vector<PlacementBranch> placement_branches(const GreedyTree &tree) {
 // Immutable CSR child memberships are shared by the bounded mutable NNI states.
 // Observation frequencies preserve all original-family multiplicities after
 // partition deduplication; no triplet tensor or split-by-partition table exists.
+//
+// A species' memberships are its observed children in increasing order. They
+// are kept either as plain 32-bit identifiers or encoded: in blocks of `block`
+// memberships, each block starting with its absolute child identifier and
+// continuing with LEB128 gaps. Both forms visit the same children in the same
+// order. The plain array is decoded on demand for the placement paths that
+// read it directly.
 struct ColourIndex {
+    static constexpr uint64_t block = 4096;
     size_t taxa;
-    std::vector<Id> parts, part_of_child, memberships;
+    std::vector<Id> parts, part_of_child;
     std::vector<uint64_t> offsets;
     std::vector<uint32_t> frequency;
+    bool encoded = false;
+    std::vector<uint8_t> bytes;
+    // block_first[taxon]: the species' first block; block_at[b]: its byte.
+    std::vector<uint64_t> block_first, block_at;
+    // Plain form; empty in the encoded form until plain() decodes it.
+    std::vector<Id> memberships;
 
-    ColourIndex(const Observations &observed, size_t n) : taxa(n), offsets(n + 1, 0) {
+    static uint32_t varint_size(uint32_t value) {
+        return value < (1u << 7) ? 1 : value < (1u << 14) ? 2 : value < (1u << 21) ? 3 :
+               value < (1u << 28) ? 4 : 5;
+    }
+    static uint8_t *write_varint(uint8_t *out, uint32_t value) {
+        while (value >= 0x80) {
+            *out++ = uint8_t(value | 0x80);
+            value >>= 7;
+        }
+        *out++ = uint8_t(value);
+        return out;
+    }
+    static uint32_t read_varint(const uint8_t *&in) {
+        uint32_t value = *in++;
+        if (value < 0x80)
+            return value;
+        value &= 0x7f;
+        for (int shift = 7;; shift += 7) {
+            const uint32_t byte = *in++;
+            value |= (byte & 0x7f) << shift;
+            if (byte < 0x80)
+                return value;
+        }
+    }
+    // Most gaps take one or two bytes: both are read without a branch on the
+    // length (the array is padded, so the second byte always exists).
+    static uint32_t read_gap(const uint8_t *&in) {
+        const uint32_t word = uint32_t(in[0]) | uint32_t(in[1]) << 8;
+        if (__builtin_expect((word & 0x8080) == 0x8080, 0))
+            return read_varint(in);
+        const uint32_t two = (word >> 7) & 1;
+        in += 1 + two;
+        return (word & 0x7f) | ((word >> 1) & 0x3f80 & (0u - two));
+    }
+
+    ColourIndex(const Observations &observed, size_t n, bool encode = false)
+        : taxa(n), offsets(n + 1, 0), encoded(encode) {
         if (observed.child_sets.size() >= none)
             throw std::runtime_error("S3 child membership index exceeds 32-bit identifiers");
         parts.reserve(observed.partitions.size() + 1);
@@ -281,6 +331,10 @@ struct ColourIndex {
                 }
             }
         };
+        // Children are visited in increasing order, so each species' list is
+        // sorted. The encoded lengths need the previous child of each species.
+        std::vector<Id> last(encode ? n : 0);
+        std::vector<uint64_t> length(encode ? n : 0);
         for (Id p = 0; p < observed.partitions.size(); ++p) {
             const Observation &part = observed.partitions[p];
             if (part.offset != parts.back())
@@ -292,6 +346,11 @@ struct ColourIndex {
                 visit_taxa(set, [&](Id taxon) {
                     if (taxon >= n)
                         throw std::runtime_error("Invalid S3 observation species");
+                    if (encode) {
+                        const uint64_t k = offsets[taxon + 1];
+                        length[taxon] += varint_size(k % block ? child - last[taxon] : child);
+                        last[taxon] = child;
+                    }
                     ++offsets[taxon + 1];
                 });
             }
@@ -300,12 +359,86 @@ struct ColourIndex {
         }
         for (size_t i = 1; i < offsets.size(); ++i)
             offsets[i] += offsets[i - 1];
-        memberships.resize(offsets.back());
-        std::vector<uint64_t> cursor = offsets;
+        if (!encode) {
+            memberships.resize(offsets.back());
+            std::vector<uint64_t> cursor = offsets;
+            for (Id child = 0; child < observed.child_sets.size(); ++child) {
+                Id set = observed.child_sets[child];
+                visit_taxa(set, [&](Id taxon) { memberships[cursor[taxon]++] = child; });
+            }
+            return;
+        }
+        block_first.assign(n + 1, 0);
+        std::vector<uint64_t> cursor(n, 0);
+        uint64_t total = 0;
+        for (size_t taxon = 0; taxon < n; ++taxon) {
+            const uint64_t count = offsets[taxon + 1] - offsets[taxon];
+            block_first[taxon + 1] = block_first[taxon] + (count + block - 1) / block;
+            cursor[taxon] = total;
+            total += length[taxon];
+        }
+        std::vector<uint64_t>().swap(length);
+        bytes.resize(total + 8); // read_gap's padding
+        block_at.resize(block_first[n]);
+        std::vector<uint64_t> seen(n, 0);
         for (Id child = 0; child < observed.child_sets.size(); ++child) {
             Id set = observed.child_sets[child];
-            visit_taxa(set, [&](Id taxon) { memberships[cursor[taxon]++] = child; });
+            visit_taxa(set, [&](Id taxon) {
+                const uint64_t k = seen[taxon]++;
+                if (k % block == 0)
+                    block_at[block_first[taxon] + k / block] = cursor[taxon];
+                uint8_t *out = bytes.data() + cursor[taxon];
+                cursor[taxon] = write_varint(out, k % block ? child - last[taxon] : child) -
+                                bytes.data();
+                last[taxon] = child;
+            });
         }
+    }
+
+    uint64_t bytes_used() const {
+        return encoded ? bytes.size() + 8 * block_at.size() + 8 * block_first.size()
+                       : 4 * memberships.size();
+    }
+
+    // Calls visit(child) for the memberships [begin, end) of taxon. In the
+    // encoded form begin must start a block of the species: its first
+    // membership plus a multiple of `block`.
+    template <class Visit>
+    void visit(Id taxon, uint64_t begin, uint64_t end, Visit &&visit) const {
+        if (!encoded) {
+            for (uint64_t at = begin; at < end; ++at)
+                visit(memberships[at]);
+            return;
+        }
+        const uint64_t into = begin - offsets[taxon];
+        if (into % block)
+            throw std::logic_error("S3 colour index visit must start a block");
+        uint64_t b = block_first[taxon] + into / block;
+        for (uint64_t at = begin; at < end; ++b) {
+            const uint8_t *in = bytes.data() + block_at[b];
+            const uint64_t stop = std::min(end, at + block);
+            Id child = read_varint(in);
+            visit(child);
+            for (++at; at < stop; ++at) {
+                child += read_gap(in);
+                visit(child);
+            }
+        }
+    }
+    template <class Visit> void visit(Id taxon, Visit &&visit_child) const {
+        visit(taxon, offsets[taxon], offsets[taxon + 1], visit_child);
+    }
+
+    // The plain array, decoded once if the index is encoded.
+    const std::vector<Id> &plain(int threads) {
+        if (encoded && memberships.size() != offsets.back()) {
+            memberships.resize(offsets.back());
+            parallel_for(taxa, threads, [&](size_t taxon) {
+                uint64_t at = offsets[taxon];
+                visit(Id(taxon), [&](Id child) { memberships[at++] = child; });
+            });
+        }
+        return memberships;
     }
 };
 
@@ -352,13 +485,13 @@ template <class Count> class ColourState final : public ColourStateBase {
         for (Id taxon = 0; taxon < index.taxa; ++taxon) {
             if (desired[taxon] == colours[taxon])
                 continue;
-            for (uint64_t at = index.offsets[taxon]; at < index.offsets[taxon + 1]; ++at) {
-                Id part = index.part_of_child[index.memberships[at]];
+            index.visit(taxon, [&](Id child) {
+                Id part = index.part_of_child[child];
                 if (marks[part] != epoch) {
                     marks[part] = epoch;
                     touched.push_back(part);
                 }
-            }
+            });
         }
         for (Id part : touched)
             accumulate(part, -1);
@@ -366,13 +499,13 @@ template <class Count> class ColourState final : public ColourStateBase {
             int before = colours[taxon], after = desired[taxon];
             if (before == after)
                 continue;
-            for (uint64_t at = index.offsets[taxon]; at < index.offsets[taxon + 1]; ++at) {
-                size_t base = 3ULL * index.memberships[at];
+            index.visit(taxon, [&](Id child) {
+                size_t base = 3ULL * child;
                 if (before >= 0)
                     --counts[base + before];
                 if (after >= 0)
                     ++counts[base + after];
-            }
+            });
             colours[taxon] = static_cast<int8_t>(after);
         }
         for (Id part : touched)
@@ -485,7 +618,8 @@ template <class Count> class SharedColourState final : public ColourStateBase {
         }
         changed.clear();
         units.clear();
-        constexpr uint64_t unit_size = 4096;
+        // A unit is one block of the encoded index.
+        constexpr uint64_t unit_size = ColourIndex::block;
         uint64_t work = 0;
         for (Id taxon = 0; taxon < index.taxa; ++taxon) {
             if (desired[taxon] == colours[taxon])
@@ -519,13 +653,12 @@ template <class Count> class SharedColourState final : public ColourStateBase {
                     const Item tag = Item(colours[unit.taxon] + 1) << 32 |
                                      Item(desired[unit.taxon] + 1) << 40;
                     auto &lists = scatter[w];
-                    for (uint64_t at = unit.begin; at < unit.end; ++at) {
-                        const Id child = index.memberships[at];
+                    index.visit(unit.taxon, unit.begin, unit.end, [&](Id child) {
                         const size_t b = bucket_count == 1 ? 0 :
                             size_t(std::upper_bound(bounds.begin() + 1, bounds.end(), child) -
                                    bounds.begin() - 1);
                         lists[b].push_back(tag | child);
-                    }
+                    });
                 }
             };
             std::vector<const std::vector<Item> *> lists(workers);
@@ -679,13 +812,12 @@ template <class Count> class PlacementState final : public PlacementStateBase {
             if (before == after)
                 continue;
             Id taxon = tree.leaves[pos];
-            for (uint64_t at = index.offsets[taxon]; at < index.offsets[taxon + 1]; ++at) {
-                Id child = index.memberships[at];
+            index.visit(taxon, [&](Id child) {
                 if (before >= 0)
                     change_member(child, before, -1);
                 if (after >= 0)
                     change_member(child, after, 1);
-            }
+            });
             colours[pos] = static_cast<int8_t>(after);
         }
     }
@@ -713,11 +845,10 @@ template <class Count> class PlacementState final : public PlacementStateBase {
         for (Id taxon : tree.leaves)
             if (taxon == x)
                 throw std::invalid_argument("S3 placement query is already in backbone");
-        for (uint64_t at = index.offsets[x]; at < index.offsets[x + 1]; ++at) {
-            Id child = index.memberships[at];
+        index.visit(x, [&](Id child) {
             focus_child[child] = 1;
             ++parts[index.part_of_child[child]].focus_count;
-        }
+        });
         stack.push_back({tree.root, false, 0});
         while (!stack.empty()) {
             Frame frame = stack.back();
@@ -755,11 +886,10 @@ template <class Count> class PlacementState final : public PlacementStateBase {
                 stack.pop_back();
             }
         }
-        for (uint64_t at = index.offsets[x]; at < index.offsets[x + 1]; ++at) {
-            Id child = index.memberships[at];
+        index.visit(x, [&](Id child) {
             focus_child[child] = 0;
             --parts[index.part_of_child[child]].focus_count;
-        }
+        });
         if (totals != GroupScores{{0, 0, 0}})
             throw std::logic_error("S3 placement failed to release colour state");
         return result;
@@ -1331,10 +1461,12 @@ Id partition_triplet_dp(GreedyTree &target, const Genes &genes,
 
 namespace {
 // owned: the caller's gene trees, released once the rounds' setup has read
-// them; the backbone restrictions then use their compact form.
+// them; the backbone restrictions then use their compact form. parsed: the
+// gene trees already in that form (genes is then empty); the setup rebuilds
+// them one at a time.
 std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<Tree> *owned,
-                                   const Registry &registry, const Config &cfg,
-                                   Observations *shared_observations) {
+                                   CompactGenes *parsed, const Registry &registry,
+                                   const Config &cfg, Observations *shared_observations) {
     const size_t n = registry.size();
     if (n <= 100) {
         // The executable routes this case through S2's complete DP pipeline.
@@ -1346,14 +1478,21 @@ std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<T
     if (shared_observations &&
         shared_observations->sets.indexed() != (cfg.intersection == Intersection::I2))
         throw std::invalid_argument("S3 shared observations use a different intersection mode");
+    const HeldGeneTrees held(genes);
+    std::unique_ptr<CompactGeneTrees> rebuilt;
+    if (parsed)
+        rebuilt = std::make_unique<CompactGeneTrees>(*parsed);
+    const GeneTrees &source = parsed ? static_cast<const GeneTrees &>(*rebuilt) : held;
     // Each component as its species in leaf order and its shape bits; its
     // missing species are read from its scope's leaf interval when needed.
-    CompactComponents disco = compact_disco(genes, n, Scope::DUPLICATION, "S3", cfg);
+    CompactComponents disco =
+        parsed ? compact_disco(source, parsed->leaves, n, Scope::DUPLICATION, "S3", cfg)
+               : compact_disco(genes, n, Scope::DUPLICATION, "S3", cfg);
     if (disco.size() == 0)
         throw std::runtime_error("S3 needs at least one DISCO component");
     Observations owned_observations(cfg.intersection);
     if (!shared_observations) {
-        owned_observations = build_observations(genes, cfg.intersection, cfg.threads);
+        owned_observations = build_observations(source, cfg.intersection, cfg.threads);
         owned_observations.sets.freeze();
     }
     const Observations &observed = shared_observations ? *shared_observations : owned_observations;
@@ -1373,17 +1512,28 @@ std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<T
     bool dense = false;
     if (use_cuda) {
         const auto start = std::chrono::steady_clock::now();
-        dense = make_dense_forest(genes, n, cfg.threads, forest);
+        // The species in leaf order are the array the DISCO components hold.
+        const std::shared_ptr<const std::vector<Id>> leaf_species(disco.positions,
+                                                                  &disco.positions->species);
+        dense = make_dense_forest(source, n, cfg.threads, forest, &disco.positions->offsets,
+                                  leaf_species);
         if (dense)
             log(cfg, "S3 dense placement forest: " + std::to_string(forest.species.size()) +
-                         " gene leaves, " + std::to_string(forest.bytes() >> 20) + " MiB");
+                         " gene leaves, " + std::to_string(forest.bytes() >> 20) + " MiB" +
+                         (forest.species.owned() ? "" : " (species in leaf order shared)"));
         else
             log(cfg, "S3 dense placement needs binary gene trees; observation-based placement");
         s3_elapsed(cfg, "dense placement forest", start);
     }
     CompactGenes compact_genes;
-    const bool compact = owned && CompactGenes::build(genes, disco.positions, compact_genes);
-    if (compact) {
+    bool compact = false;
+    if (parsed) {
+        rebuilt.reset();
+        compact_genes = std::move(*parsed);
+        compact = true;
+    } else
+        compact = owned && CompactGenes::build(genes, disco.positions, compact_genes);
+    if (compact && owned) {
         const size_t families = genes.size();
         std::vector<Tree>().swap(*owned);
 #if defined(__GLIBC__)
@@ -1395,8 +1545,22 @@ std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<T
     } else if (owned)
         log(cfg, "S3 gene trees kept: not all binary");
     // Built after the release, so the gene trees and the colour index are
-    // never held together.
-    ColourIndex colour(observed, n);
+    // never held together. With dense placement the NNI scorer is its only
+    // reader, which walks each species' list in order, so the index is kept
+    // encoded. STELAR_S3_COLOUR_INDEX=plain|encoded overrides the choice.
+    bool encode_colour = dense;
+    if (const char *form = std::getenv("STELAR_S3_COLOUR_INDEX"); form && *form) {
+        const std::string value = form;
+        if (value != "plain" && value != "encoded")
+            throw std::invalid_argument("STELAR_S3_COLOUR_INDEX must be plain or encoded");
+        encode_colour = value == "encoded";
+    }
+    const auto colour_start = std::chrono::steady_clock::now();
+    ColourIndex colour(observed, n, encode_colour);
+    log(cfg, "S3 colour index: " + std::to_string(colour.offsets.back()) + " memberships, " +
+                 std::to_string(colour.bytes_used() >> 20) + " MiB " +
+                 (colour.encoded ? "encoded" : "plain"));
+    s3_elapsed(cfg, "colour index", colour_start);
     log(cfg, "Temporary S3: partition trees use subset-local triplet DP");
     JavaRandom random(cfg.seed);
     std::vector<Tree> proposals;
@@ -1423,8 +1587,12 @@ std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<T
             edge_id[edges[i]] = i;
         auto start = std::chrono::steady_clock::now();
         {
-            const PlacementIndexView view{colour.taxa, colour.parts, colour.part_of_child,
-                                          colour.memberships, colour.offsets, colour.frequency};
+            // The fallback placements read the plain memberships.
+            auto view = [&] {
+                return PlacementIndexView{colour.taxa, colour.parts, colour.part_of_child,
+                                          colour.plain(cfg.threads), colour.offsets,
+                                          colour.frequency};
+            };
             std::unique_ptr<CudaPlacement> gpu;
             if (dense) {
                 try {
@@ -1442,7 +1610,7 @@ std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<T
             const bool dense_gpu = bool(gpu);
             if (use_cuda && !gpu) {
                 try {
-                    gpu = make_cuda_placement(view, tree.leaves, placement_branches(tree), cfg);
+                    gpu = make_cuda_placement(view(), tree.leaves, placement_branches(tree), cfg);
                     if (!gpu && cfg.gpu_strict)
                         throw std::runtime_error("S3 CUDA aggregate placement unavailable");
                 } catch (const std::exception &error) {
@@ -1455,7 +1623,7 @@ std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<T
             std::shared_ptr<const SparsePlacementPlan> sparse;
             if (!gpu) {
                 try {
-                    sparse = make_sparse_placement_plan(view, tree.leaves, placement_branches(tree));
+                    sparse = make_sparse_placement_plan(view(), tree.leaves, placement_branches(tree));
                     log(cfg, "S3 sparse placement plan: " + std::to_string(sparse->part_ids.size()) +
                         " relevant partitions, " + std::to_string(sparse->virtual_forks) +
                         " virtual forks, " + std::to_string(sparse->detail_count()) +
@@ -1544,12 +1712,18 @@ std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<T
 
 std::vector<Tree> generate_s6(const std::vector<Tree> &genes, const Registry &registry,
                               const Config &cfg, Observations *shared_observations) {
-    return generate_s6_from(genes, nullptr, registry, cfg, shared_observations);
+    return generate_s6_from(genes, nullptr, nullptr, registry, cfg, shared_observations);
 }
 
 std::vector<Tree> generate_s6(std::vector<Tree> &&genes, const Registry &registry,
                               const Config &cfg, Observations *shared_observations) {
-    return generate_s6_from(genes, &genes, registry, cfg, shared_observations);
+    return generate_s6_from(genes, &genes, nullptr, registry, cfg, shared_observations);
+}
+
+std::vector<Tree> generate_s6(CompactGenes &&genes, const Registry &registry, const Config &cfg,
+                              Observations *shared_observations) {
+    const std::vector<Tree> none_held;
+    return generate_s6_from(none_held, nullptr, &genes, registry, cfg, shared_observations);
 }
 
 } // namespace stelar

@@ -1,4 +1,5 @@
 #include "stelar/core.hpp"
+#include "stelar/compact.hpp"
 #include "stelar/preprocessing.hpp"
 #include <cerrno>
 #include <cmath>
@@ -866,7 +867,31 @@ int execute(Config cfg) {
         preprocessing = tagged.path;
     }
     Registry reg;
-    auto genes = read_trees(preprocessing, reg);
+    std::vector<Tree> genes;
+    // S3 parses binary gene trees straight into shape and event bits, so the
+    // trees are never all held as Tree objects; its setup rebuilds them one at
+    // a time. STELAR_S3_STREAM_PARSE=0 reads them as Tree objects instead.
+    CompactGenes parsed;
+    bool streamed = false;
+    if (cfg.mode == 3 && !cfg.score_only && cfg.taxa_file.empty() &&
+        !cfg.option("--verify-parse") && !cfg.option("--verify-distance-matrix") &&
+        !cfg.option("--verify-similarity-matrix") && !cfg.option("--verify-upgma")) {
+        const char *stream = std::getenv("STELAR_S3_STREAM_PARSE");
+        if (!stream || std::string(stream) != "0") {
+            streamed = read_compact_genes(preprocessing, reg, parsed);
+            if (!streamed)
+                reg = Registry{};
+        }
+    }
+    if (streamed && reg.size() <= 100) {
+        // S3 hands at most 100 species to S2, which reads Tree objects.
+        genes.resize(parsed.size());
+        for (size_t t = 0; t < genes.size(); ++t)
+            parsed.tree(t, genes[t]);
+        parsed = CompactGenes{};
+        streamed = false;
+    } else if (!streamed)
+        genes = read_trees(preprocessing, reg);
     filter_taxa(genes, reg, cfg);
     polytomy = false;
     for (auto &t : genes)
@@ -874,8 +899,11 @@ int execute(Config cfg) {
             polytomy = true;
     if (reg.size() < 1)
         throw std::invalid_argument("No species remain");
-    log(cfg, "Parsed " + std::to_string(genes.size()) + " gene families and " +
-                 std::to_string(reg.size()) + " species");
+    log(cfg, "Parsed " + std::to_string(streamed ? parsed.size() : genes.size()) +
+                 " gene families and " + std::to_string(reg.size()) + " species" +
+                 (streamed ? "; binary, kept as shape and event bits (" +
+                                 std::to_string((parsed.bytes() + 4 * parsed.leaves->species.size()) >> 20) +
+                                 " MiB)" : ""));
     if (cfg.option("--verify-parse")) {
         std::string out;
         for (auto &t : genes)
@@ -916,12 +944,13 @@ int execute(Config cfg) {
     }
     if (matrix_diagnostic(genes, reg, cfg))
         return 0;
-    const size_t family_count = genes.size();
+    const size_t family_count = streamed ? parsed.size() : genes.size();
     std::unique_ptr<Observations> original_observations;
     auto prepare_observations = [&] {
         const auto started = std::chrono::steady_clock::now();
         original_observations = std::make_unique<Observations>(
-            build_observations(genes, cfg.intersection, cfg.threads));
+            streamed ? build_observations(CompactGeneTrees(parsed), cfg.intersection, cfg.threads)
+                     : build_observations(genes, cfg.intersection, cfg.threads));
         original_observations->sets.freeze();
         log(cfg, "Original observation preparation: " +
                      std::to_string(std::chrono::duration<double>(
@@ -942,7 +971,8 @@ int execute(Config cfg) {
         add_s4_candidates(candidates, genes, reg, cfg);
     else {
         // The final DP reads only the observations, so S3 may release the trees.
-        auto guides = generate_s6(std::move(genes), reg, cfg, original_observations.get());
+        auto guides = streamed ? generate_s6(std::move(parsed), reg, cfg, original_observations.get())
+                               : generate_s6(std::move(genes), reg, cfg, original_observations.get());
         for (auto &t : guides)
             candidates.add_tree(t, false);
     }

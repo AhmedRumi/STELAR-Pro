@@ -69,10 +69,40 @@ Tree parse_newick(const std::string &, Registry &, bool register_names = true,
                   bool strip_copy_suffix = true);
 std::vector<Tree> read_trees(const std::string &, Registry &, bool register_names = true,
                              bool strip_copy_suffix = true);
+// The trees of a file one at a time, in read_trees' order, until `each`
+// returns false.
+void read_trees_each(const std::string &, Registry &, const std::function<bool(Tree &&)> &each,
+                     bool register_names = true, bool strip_copy_suffix = true);
 std::string newick(const Tree &, const Registry &, bool event_tags = false);
 Tree restrict_tree(const Tree &, const std::vector<int> &);
 std::vector<Tree> restrict_genes(const std::vector<Tree> &, const std::vector<Id> &, size_t,
                                int threads = 1);
+// Gene trees by family index, either held as Tree objects or rebuilt one at a
+// time from a compact form, so that a caller that walks the families one by
+// one never needs all of them at once.
+class GeneTrees {
+  public:
+    virtual ~GeneTrees() = default;
+    virtual size_t size() const = 0;
+    virtual size_t node_count(size_t) const = 0;
+    // Tree t: the held tree, or one rebuilt into scratch.
+    virtual const Tree &get(size_t, Tree &scratch) const = 0;
+};
+class HeldGeneTrees final : public GeneTrees {
+    const std::vector<Tree> &genes_;
+
+  public:
+    explicit HeldGeneTrees(const std::vector<Tree> &genes) : genes_(genes) {}
+    size_t size() const override {
+        return genes_.size();
+    }
+    size_t node_count(size_t t) const override {
+        return genes_[t].nodes.size();
+    }
+    const Tree &get(size_t t, Tree &) const override {
+        return genes_[t];
+    }
+};
 struct Config {
     Intersection intersection = Intersection::I2;
     int mode = 1, threads = 1, seeds = 2, rounds = 4;
@@ -212,10 +242,12 @@ struct Observations {
 };
 Observations build_observations(const std::vector<Tree> &, Intersection = Intersection::I1,
                                 int threads = 1);
+Observations build_observations(const GeneTrees &, Intersection, int threads);
 void indexed_add_tree(CandidateSpace &, const Tree &, bool);
 void indexed_add_trees(CandidateSpace &, const std::vector<Tree> &, bool, int,
                        size_t begin = 0, size_t end = std::numeric_limits<size_t>::max());
 Observations build_indexed_observations(const std::vector<Tree> &, int threads = 1);
+Observations build_indexed_observations(const GeneTrees &, int threads);
 uint32_t indexed_intersection(const SetPool &, Id, const SetPool &, Id);
 Score split_weight(const SetPool &, Id, Id, const Observations &);
 struct InferenceResult {
@@ -411,6 +443,10 @@ std::vector<Tree> generate_s6(const std::vector<Tree> &, const Registry &, const
 // The same, releasing the gene trees after the rounds' setup when all are binary.
 std::vector<Tree> generate_s6(std::vector<Tree> &&, const Registry &, const Config &,
                              Observations *shared_observations = nullptr);
+// S3 from gene trees parsed straight into compact form (read_compact_genes).
+struct CompactGenes;
+std::vector<Tree> generate_s6(CompactGenes &&, const Registry &, const Config &,
+                              Observations *shared_observations = nullptr);
 bool cuda_available(std::string *reason = nullptr);
 std::vector<Split> cuda_cross_candidates(const CandidateSpace &, const Config &);
 std::vector<Score> cuda_weights(const CandidateSpace &, const Observations &,

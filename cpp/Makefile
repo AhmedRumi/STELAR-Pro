@@ -15,7 +15,7 @@ $(BUILD) bin:
 $(BUILD)/%.o: src/%.cpp include/stelar/core.hpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 $(BUILD)/s6.o: include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp include/stelar/compact.hpp
-$(BUILD)/main.o: include/stelar/preprocessing.hpp
+$(BUILD)/main.o: include/stelar/preprocessing.hpp include/stelar/compact.hpp
 $(BUILD)/s4.o: include/stelar/compact.hpp
 $(BUILD)/cuda_stub.o: include/stelar/dense_placement.hpp
 $(BUILD)/test_preprocessing: test/test_preprocessing.cpp include/stelar/preprocessing.hpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)

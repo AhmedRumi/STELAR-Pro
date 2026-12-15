@@ -374,10 +374,19 @@ Tree parse_newick(const std::string &s, Registry &r, bool reg, bool) {
     return Parser{s, r, reg, 0, Tree{}}.parse();
 }
 std::vector<Tree> read_trees(const std::string &path, Registry &r, bool reg, bool strip) {
+    std::vector<Tree> out;
+    read_trees_each(path, r, [&](Tree &&tree) {
+        out.push_back(std::move(tree));
+        return true;
+    }, reg, strip);
+    return out;
+}
+void read_trees_each(const std::string &path, Registry &r, const std::function<bool(Tree &&)> &each,
+                     bool reg, bool strip) {
     std::ifstream f(path);
     if (!f)
         throw std::runtime_error("Cannot open tree file: " + path);
-    std::vector<Tree> out;
+    size_t count = 0;
     std::string s;
     char c;
     bool quoted = false;
@@ -397,16 +406,19 @@ std::vector<Tree> read_trees(const std::string &path, Registry &r, bool reg, boo
             else if (c == ']')
                 --comment;
             if (c == ';' && !comment) {
-                out.push_back(parse_newick(s, r, reg, strip));
+                ++count;
+                if (!each(parse_newick(s, r, reg, strip)))
+                    return;
                 s.clear();
             }
         }
     }
-    if (s.find_first_not_of(" \r\n\t") != std::string::npos)
-        out.push_back(parse_newick(s, r, reg, strip));
-    if (out.empty())
+    if (s.find_first_not_of(" \r\n\t") != std::string::npos) {
+        ++count;
+        each(parse_newick(s, r, reg, strip));
+    }
+    if (!count)
         throw std::invalid_argument("Empty gene tree file");
-    return out;
 }
 std::string newick(const Tree &t, const Registry &r, bool tags) {
     if (t.root == none)
@@ -1009,6 +1021,9 @@ std::vector<Id> CandidateSpace::reachable(bool prune) const {
     return out;
 }
 Observations build_observations(const std::vector<Tree> &trees, Intersection mode, int threads) {
+    return build_observations(HeldGeneTrees(trees), mode, threads);
+}
+Observations build_observations(const GeneTrees &trees, Intersection mode, int threads) {
     if (mode == Intersection::I2)
         return build_indexed_observations(trees, threads);
     Observations o;
@@ -1049,7 +1064,10 @@ Observations build_observations(const std::vector<Tree> &trees, Intersection mod
     for (size_t begin = 0; begin < trees.size(); begin += window) {
         const size_t count = std::min(window, trees.size() - begin);
         std::vector<PreparedFamily> prepared(count);
-        parallel_for(count, threads, [&](size_t i) { prepared[i] = prepare(trees[begin + i]); });
+        parallel_for(count, threads, [&](size_t i) {
+            Tree scratch;
+            prepared[i] = prepare(trees.get(begin + i, scratch));
+        });
         for (auto &family : prepared) {
             size_t offset = 0;
             for (uint32_t degree : family.degrees) {

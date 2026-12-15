@@ -548,6 +548,9 @@ void indexed_add_trees(CandidateSpace &space, const std::vector<Tree> &trees, bo
     }
 }
 Observations build_indexed_observations(const std::vector<Tree> &trees, int threads) {
+    return build_indexed_observations(HeldGeneTrees(trees), threads);
+}
+Observations build_indexed_observations(const GeneTrees &trees, int threads) {
     Observations observed(Intersection::I2);
     std::unordered_map<uint64_t, std::vector<Id>> partitions;
     struct PreparedChild {
@@ -590,7 +593,10 @@ Observations build_indexed_observations(const std::vector<Tree> &trees, int thre
     for (size_t begin = 0; begin < trees.size(); begin += window) {
         const size_t count = std::min(window, trees.size() - begin);
         std::vector<PreparedFamily> prepared(count);
-        parallel_for(count, threads, [&](size_t i) { prepared[i] = prepare(trees[begin + i]); });
+        parallel_for(count, threads, [&](size_t i) {
+            Tree scratch;
+            prepared[i] = prepare(trees.get(begin + i, scratch));
+        });
         for (auto &family : prepared) {
             size_t offset = 0;
             for (uint32_t degree : family.degrees) {

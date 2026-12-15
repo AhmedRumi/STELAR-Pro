@@ -362,8 +362,7 @@ struct CompactBuilder {
     }
 
     // The families genes[from, from + count) in order; out.positions holds them.
-    void add(const std::vector<Tree> &genes, size_t from, size_t count, size_t n,
-             const Config &cfg) {
+    void add(const GeneTrees &genes, size_t from, size_t count, size_t n, const Config &cfg) {
         const size_t first_family = families;
         auto phase = std::chrono::steady_clock::now();
         std::vector<FamilyComponents> fam(count);
@@ -372,14 +371,15 @@ struct CompactBuilder {
         std::vector<size_t> order(count);
         std::iota(order.begin(), order.end(), size_t(0));
         std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) {
-            return genes[from + x].nodes.size() > genes[from + y].nodes.size();
+            return genes.node_count(from + x) > genes.node_count(from + y);
         });
         parallel_for(count, cfg.threads, [&](size_t k) {
             const size_t i = order[k];
             thread_local std::vector<uint32_t> stamp;
             thread_local uint32_t epoch = 0;
             try {
-                disco_family(genes[from + i], fam[i], stamp, epoch, scope);
+                Tree scratch;
+                disco_family(genes.get(from + i, scratch), fam[i], stamp, epoch, scope);
             } catch (...) {
                 error[i] = std::current_exception();
             }
@@ -441,13 +441,20 @@ struct CompactBuilder {
         families += count;
         t_append += since(phase);
         phase = std::chrono::steady_clock::now();
+        auto part = [&](size_t families) {
+            std::vector<Tree> trees(families);
+            for (size_t i = 0; i < families; ++i) {
+                Tree scratch;
+                const Tree &tree = genes.get(from + i, scratch);
+                trees[i] = &tree == &scratch ? std::move(scratch) : tree;
+            }
+            return trees;
+        };
         if (check_all()) {
-            check(std::vector<Tree>(genes.begin() + long(from), genes.begin() + long(from + count)),
-                  base, n, cfg);
+            check(part(count), base, n, cfg);
             checked += count;
         } else if (first_family == 0 && count) {
-            check(std::vector<Tree>(genes.begin() + long(from), genes.begin() + long(from + 1)),
-                  base, n, cfg);
+            check(part(1), base, n, cfg);
             ++checked;
         }
         t_check += since(phase);
@@ -474,16 +481,22 @@ struct CompactBuilder {
 };
 
 // decompose(genes, n, scope) as compact components, family batches in order.
-inline CompactComponents compact_disco(const std::vector<Tree> &genes, size_t n, Scope scope,
-                                       const char *label, const Config &cfg) {
+// `positions` holds the families' species in leaf order.
+inline CompactComponents compact_disco(const GeneTrees &genes,
+                                       std::shared_ptr<const LeafSpecies> positions, size_t n,
+                                       Scope scope, const char *label, const Config &cfg) {
     CompactBuilder builder;
     builder.scope = scope;
     builder.label = label;
-    builder.out.positions = LeafSpecies::of(genes); // read by the check's missing species
+    builder.out.positions = std::move(positions); // read by the check's missing species
     const size_t batch = std::max<size_t>(1, std::min<size_t>(256, size_t(std::max(1, cfg.threads)) * 8));
     for (size_t from = 0; from < genes.size(); from += batch)
         builder.add(genes, from, std::min(batch, genes.size() - from), n, cfg);
     return builder.finish(cfg);
+}
+inline CompactComponents compact_disco(const std::vector<Tree> &genes, size_t n, Scope scope,
+                                       const char *label, const Config &cfg) {
+    return compact_disco(HeldGeneTrees(genes), LeafSpecies::of(genes), n, scope, label, cfg);
 }
 
 // Binary event-tagged gene trees after preprocessing, kept for restriction
@@ -551,18 +564,56 @@ struct CompactGenes {
         out.leaves = std::move(species);
         return true;
     }
+    // Appends the shape and event bits of one more tree; false unless it is
+    // binary. Its species in leaf order go to the shared LeafSpecies.
+    bool append(const Tree &gene) {
+        if (gene.scoped || !gene.missing.empty())
+            return false;
+        auto set = [](std::vector<uint64_t> &bits, uint64_t at) {
+            if (bits.size() <= at >> 6)
+                bits.resize((at >> 6) + 1, 0);
+            bits[at >> 6] |= uint64_t(1) << (at & 63);
+        };
+        uint64_t node = node_off.back(), inner = inner_off.back();
+        if (gene.root != none)
+            for (Id i : gene.postorder()) {
+                const Node &v = gene.nodes[i];
+                if (v.child == none) {
+                    ++node;
+                    continue;
+                }
+                const Id right = gene.nodes[v.child].next;
+                if (right == none || gene.nodes[right].next != none)
+                    return false;
+                set(shape, node++);
+                if (v.event == DUPLICATION)
+                    set(events, inner);
+                ++inner;
+            }
+        node_off.push_back(node);
+        inner_off.push_back(inner);
+        return true;
+    }
+    // The parsed tree t: the same nodes, in the same order, as parse_newick.
+    void tree(size_t t, Tree &out) const {
+        rebuild(t, [](Id taxon) { return int64_t(taxon); }, out);
+    }
     // restrict_tree(genes[t], map) without the gene tree.
     void restricted(size_t t, const std::vector<int> &map, Tree &out) const {
+        rebuild(t, [&](Id taxon) { return taxon < map.size() ? int64_t(map[taxon]) : int64_t(-1); },
+                out);
+    }
+    template <class Map> void rebuild(size_t t, Map map, Tree &out) const {
         out = Tree{};
         thread_local std::vector<Id> stack;
         stack.clear();
         uint64_t k = leaves->offsets[t], inner = inner_off[t];
         for (uint64_t b = node_off[t]; b < node_off[t + 1]; ++b) {
             if (!((shape[b >> 6] >> (b & 63)) & 1)) {
-                const Id taxon = leaves->species[k++];
-                if (taxon < map.size() && map[taxon] >= 0) {
+                const int64_t mapped = map(leaves->species[k++]);
+                if (mapped >= 0) {
                     Node node;
-                    node.taxon = Id(map[taxon]);
+                    node.taxon = Id(mapped);
                     node.lo = uint32_t(out.leaves.size());
                     node.hi = node.lo + 1;
                     out.leaves.push_back(node.taxon);
@@ -620,4 +671,55 @@ inline std::vector<Tree> restrict_genes(const CompactGenes &genes, const std::ve
     }
     return o;
 }
+// Compact gene trees as GeneTrees, each rebuilt when asked for.
+class CompactGeneTrees final : public GeneTrees {
+    const CompactGenes &genes_;
+
+  public:
+    explicit CompactGeneTrees(const CompactGenes &genes) : genes_(genes) {}
+    size_t size() const override {
+        return genes_.size();
+    }
+    size_t node_count(size_t t) const override {
+        return size_t(genes_.node_off[t + 1] - genes_.node_off[t]);
+    }
+    const Tree &get(size_t t, Tree &scratch) const override {
+        genes_.tree(t, scratch);
+        return scratch;
+    }
+};
+
+// The trees of a file straight into compact form, one at a time, with the
+// species registered in read_trees' order. False at the first tree that is
+// not binary, leaving `out` empty; the caller then reads the file again with
+// read_trees into a fresh registry.
+inline bool read_compact_genes(const std::string &path, Registry &registry, CompactGenes &out) {
+    out = CompactGenes{};
+    auto species = std::make_shared<LeafSpecies>();
+    bool binary = true;
+    read_trees_each(path, registry, [&](Tree &&gene) {
+        if (!out.append(gene)) {
+            binary = false;
+            return false;
+        }
+        species->species.insert(species->species.end(), gene.leaves.begin(), gene.leaves.end());
+        species->offsets.push_back(species->species.size());
+        return true;
+    });
+    if (!binary) {
+        out = CompactGenes{};
+        return false;
+    }
+    out.shape.resize((out.node_off.back() + 63) / 64, 0);
+    out.events.resize((out.inner_off.back() + 63) / 64, 0);
+    out.shape.shrink_to_fit();
+    out.events.shrink_to_fit();
+    out.node_off.shrink_to_fit();
+    out.inner_off.shrink_to_fit();
+    species->species.shrink_to_fit();
+    species->offsets.shrink_to_fit();
+    out.leaves = std::move(species);
+    return true;
+}
+
 } // namespace stelar

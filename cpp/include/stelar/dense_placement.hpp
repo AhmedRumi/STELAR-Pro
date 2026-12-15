@@ -25,21 +25,55 @@ namespace stelar {
 // The prefixes cost O(|T_S|) per backbone vertex and tree, independently of
 // the number of queries or of the depth of the gene trees.
 
+// The species of all trees in DFS leaf order: owned, or shared with other
+// holders of the same array (the compact gene trees and DISCO components).
+class DenseSpecies {
+    std::shared_ptr<const std::vector<Id>> data_;
+    bool owned_ = false;
+
+  public:
+    void own(std::vector<Id> species) {
+        data_ = std::make_shared<const std::vector<Id>>(std::move(species));
+        owned_ = true;
+    }
+    void share(std::shared_ptr<const std::vector<Id>> species) {
+        data_ = std::move(species);
+        owned_ = false;
+    }
+    bool owned() const {
+        return owned_;
+    }
+    size_t size() const {
+        return data_ ? data_->size() : 0;
+    }
+    const Id *data() const {
+        return data_ ? data_->data() : nullptr;
+    }
+    Id operator[](size_t at) const {
+        return (*data_)[at];
+    }
+    bool operator==(const DenseSpecies &other) const {
+        return size() == other.size() && std::equal(data(), data() + size(), other.data());
+    }
+};
+
 // Each gene tree as its DFS leaf species and, between consecutive leaves, the
 // depth and event of their LCA. In a binary tree every internal node is the
 // LCA of exactly one consecutive leaf pair, so this is the whole topology.
 struct DenseForest {
     size_t taxa = 0;
     std::vector<uint64_t> offsets{0};
-    std::vector<Id> species;
+    DenseSpecies species;
     // gaps[offsets[t] + i] = (depth << 1) | speciation for leaves i, i + 1.
     // The slot of a tree's last leaf is unused.
     std::vector<uint32_t> gaps;
     size_t trees() const {
         return offsets.size() - 1;
     }
+    // Bytes held by the forest itself, without a shared species array.
     size_t bytes() const {
-        return offsets.capacity() * sizeof(uint64_t) + species.capacity() * sizeof(Id) +
+        return offsets.capacity() * sizeof(uint64_t) +
+               (species.owned() ? species.size() * sizeof(Id) : 0) +
                gaps.capacity() * sizeof(uint32_t);
     }
 };
@@ -96,16 +130,23 @@ inline bool flatten(const Tree &tree, size_t taxa, std::vector<Id> &species,
 } // namespace dense_placement_detail
 
 // False when some gene tree is not binary after contracting unary nodes; the
-// observation-based placement remains exact for polytomies.
-inline bool make_dense_forest(const std::vector<Tree> &genes, size_t taxa, int threads,
-                              DenseForest &forest) {
+// observation-based placement remains exact for polytomies. `leaves`, the
+// families' species in leaf order (offsets per family + 1 and species), is
+// shared rather than copied when it equals the forest's.
+inline bool make_dense_forest(const GeneTrees &genes, size_t taxa, int threads,
+                              DenseForest &forest,
+                              const std::vector<uint64_t> *leaf_offsets = nullptr,
+                              std::shared_ptr<const std::vector<Id>> leaf_species = nullptr) {
     forest = DenseForest{};
     forest.taxa = taxa;
     std::vector<std::vector<Id>> species(genes.size());
     std::vector<std::vector<uint32_t>> gaps(genes.size());
     std::atomic<bool> binary{true};
     parallel_for(genes.size(), threads, [&](size_t t) {
-        if (binary.load() && !dense_placement_detail::flatten(genes[t], taxa, species[t], gaps[t]))
+        if (!binary.load())
+            return;
+        Tree scratch;
+        if (!dense_placement_detail::flatten(genes.get(t, scratch), taxa, species[t], gaps[t]))
             binary = false;
     });
     if (!binary)
@@ -113,15 +154,35 @@ inline bool make_dense_forest(const std::vector<Tree> &genes, size_t taxa, int t
     forest.offsets.resize(genes.size() + 1, 0);
     for (size_t t = 0; t < genes.size(); ++t)
         forest.offsets[t + 1] = forest.offsets[t] + species[t].size();
-    forest.species.resize(forest.offsets.back());
+    std::atomic<bool> same{leaf_species && leaf_offsets && *leaf_offsets == forest.offsets &&
+                           leaf_species->size() == forest.offsets.back()};
+    if (same)
+        parallel_for(genes.size(), threads, [&](size_t t) {
+            if (same.load() && !std::equal(species[t].begin(), species[t].end(),
+                                           leaf_species->begin() + long(forest.offsets[t])))
+                same = false;
+        });
+    std::vector<Id> own;
+    if (!same)
+        own.resize(forest.offsets.back());
     forest.gaps.resize(forest.offsets.back());
     parallel_for(genes.size(), threads, [&](size_t t) {
-        std::copy(species[t].begin(), species[t].end(), forest.species.begin() + forest.offsets[t]);
-        std::copy(gaps[t].begin(), gaps[t].end(), forest.gaps.begin() + forest.offsets[t]);
+        if (!same)
+            std::copy(species[t].begin(), species[t].end(), own.begin() + long(forest.offsets[t]));
+        std::copy(gaps[t].begin(), gaps[t].end(), forest.gaps.begin() + long(forest.offsets[t]));
         std::vector<Id>().swap(species[t]);
         std::vector<uint32_t>().swap(gaps[t]);
     });
+    if (same)
+        forest.species.share(std::move(leaf_species));
+    else
+        forest.species.own(std::move(own));
     return true;
+}
+
+inline bool make_dense_forest(const std::vector<Tree> &genes, size_t taxa, int threads,
+                              DenseForest &forest) {
+    return make_dense_forest(HeldGeneTrees(genes), taxa, threads, forest);
 }
 
 // The internal backbone vertices as DFS rank intervals [lo, mid) | [mid, hi).

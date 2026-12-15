@@ -2,8 +2,11 @@
 // deltas and incremental NNI counts can be tested without a public test API.
 #include "../src/s6.cpp"
 #include <cassert>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
+#include <unistd.h>
 
 using namespace stelar;
 
@@ -320,6 +323,228 @@ void check_shared_colour_state() {
             }
         }
     }
+}
+
+// The encoded colour index visits the same children in the same order as the
+// plain one, whole lists and from every block start, and scores the same.
+void check_encoded_colour_index() {
+    JavaRandom rng(424242);
+    for (int trial = 0; trial < 3; ++trial) {
+        const size_t taxa = 12 + rng.next_int(6);
+        std::vector<Tree> genes;
+        for (int f = 0; f < 12; ++f) {
+            Tree gene;
+            std::vector<Id> active;
+            for (int i = 0, leaves = 3000 + rng.next_int(3000); i < leaves; ++i)
+                active.push_back(gene.add_leaf(Id(rng.next_int(int(taxa)))));
+            while (active.size() > 1) {
+                const size_t width = active.size() > 2 && rng.next_int(9) == 0 ? 3 : 2;
+                std::vector<Id> children;
+                for (size_t k = 0; k < width; ++k) {
+                    const size_t at = rng.next_int(int(active.size()));
+                    children.push_back(active[at]);
+                    active.erase(active.begin() + at);
+                }
+                active.push_back(gene.add_internal(children, rng.next_int(4) ? SPECIATION : DUPLICATION));
+            }
+            gene.root = active[0];
+            gene.index();
+            genes.push_back(std::move(gene));
+        }
+        for (Intersection mode : {Intersection::I1, Intersection::I2}) {
+            const Observations observed = build_observations(genes, mode);
+            const ColourIndex plain(observed, taxa);
+            ColourIndex encoded(observed, taxa, true);
+            assert(!plain.encoded && encoded.encoded && encoded.offsets == plain.offsets);
+            assert(encoded.parts == plain.parts && encoded.part_of_child == plain.part_of_child);
+            assert(encoded.frequency == plain.frequency && encoded.memberships.empty());
+            uint64_t longest = 0;
+            for (Id taxon = 0; taxon < taxa; ++taxon) {
+                const uint64_t begin = plain.offsets[taxon], end = plain.offsets[taxon + 1];
+                longest = std::max(longest, end - begin);
+                for (uint64_t from = begin; from <= end; from += ColourIndex::block) {
+                    for (uint64_t to : {std::min(end, from + ColourIndex::block), end}) {
+                        std::vector<Id> a, b;
+                        plain.visit(taxon, from, to, [&](Id child) { a.push_back(child); });
+                        encoded.visit(taxon, from, to, [&](Id child) { b.push_back(child); });
+                        assert(a == b && a.size() == to - from);
+                    }
+                    if (from == end)
+                        break;
+                }
+            }
+            assert(longest > 2 * ColourIndex::block);
+            assert(encoded.bytes_used() < plain.bytes_used());
+            GreedyTree tree(taxa);
+            std::vector<Id> active;
+            for (Id x = 0; x < taxa; ++x)
+                active.push_back(tree.leaf(x));
+            while (active.size() > 1) {
+                const size_t a = rng.next_int(int(active.size()));
+                const Id left = active[a];
+                active.erase(active.begin() + a);
+                const size_t b = rng.next_int(int(active.size()));
+                const Id right = active[b];
+                active.erase(active.begin() + b);
+                active.push_back(tree.joint(left, right));
+            }
+            tree.root = active[0];
+            tree.refresh();
+            ColourState<uint32_t> reference(plain), serial(encoded);
+            SharedColourState<uint32_t> split(encoded, 4, 0);
+            std::vector<Id> internal;
+            for (Id id : tree.postorder)
+                if (!tree.nodes[id].leaf() && tree.nodes[id].parent != none)
+                    internal.push_back(id);
+            for (int step = 0; step < 60; ++step) {
+                const Id v = internal[rng.next_int(int(internal.size()))];
+                const Id a = tree.nodes[v].left, b = tree.nodes[v].right;
+                const GreedyNode &up = tree.nodes[tree.nodes[v].parent];
+                const Id c = up.left == v ? up.right : up.left;
+                const GroupScores expected = reference.groups(tree, a, b, c);
+                assert(serial.groups(tree, a, b, c) == expected);
+                assert(split.groups(tree, a, b, c) == expected);
+            }
+            // Placement on a backbone of all but the last few species.
+            GreedyTree backbone(taxa);
+            std::vector<Id> joined;
+            for (Id x = 0; x + 3 < taxa; ++x)
+                joined.push_back(backbone.leaf(x));
+            while (joined.size() > 1) {
+                const Id right = joined.back();
+                joined.pop_back();
+                const size_t at = rng.next_int(int(joined.size()));
+                joined[at] = backbone.joint(joined[at], right);
+            }
+            backbone.root = joined[0];
+            backbone.refresh();
+            PlacementState<uint32_t> placed_plain(plain), placed_encoded(encoded);
+            for (Id x = Id(taxa - 3); x < taxa; ++x)
+                assert(placed_plain.evaluate(backbone, x) == placed_encoded.evaluate(backbone, x));
+            assert(encoded.plain(4) == plain.memberships);
+        }
+    }
+}
+
+// Gene trees parsed straight into compact form rebuild the parsed trees node
+// by node, and every S3 consumer reads the same from them.
+void check_streamed_parse() {
+    JavaRandom rng(8642);
+    const size_t taxa = 140;
+    Registry names;
+    for (size_t i = 0; i < taxa; ++i)
+        names.add("t" + std::to_string(i));
+    std::string text;
+    for (int f = 0; f < 9; ++f) {
+        // A node is a duplication exactly when its children share a species.
+        Tree gene;
+        std::vector<Id> active;
+        std::vector<std::vector<char>> below;
+        for (int i = 0, leaves = 150 + rng.next_int(300); i < leaves; ++i) {
+            const Id species = Id(rng.next_int(int(taxa)));
+            active.push_back(gene.add_leaf(species));
+            below.emplace_back(taxa, 0);
+            below.back()[species] = 1;
+        }
+        while (active.size() > 1) {
+            std::vector<Id> children;
+            std::vector<std::vector<char>> sets;
+            for (int k = 0; k < 2; ++k) {
+                const size_t at = rng.next_int(int(active.size()));
+                children.push_back(active[at]);
+                sets.push_back(std::move(below[at]));
+                active.erase(active.begin() + at);
+                below.erase(below.begin() + at);
+            }
+            bool shared = false;
+            for (size_t x = 0; x < taxa; ++x) {
+                shared = shared || (sets[0][x] && sets[1][x]);
+                sets[0][x] |= sets[1][x];
+            }
+            active.push_back(gene.add_internal(children, shared ? DUPLICATION : SPECIATION));
+            below.push_back(std::move(sets[0]));
+        }
+        gene.root = active[0];
+        gene.index();
+        text += newick(gene, names, true) + "\n";
+    }
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("stelar-test-stream-" + std::to_string(::getpid()) + ".tre");
+    auto write = [&](const std::string &content) {
+        std::ofstream out(path);
+        out << content;
+    };
+    write(text);
+    Registry held_registry, parsed_registry;
+    const std::vector<Tree> held = read_trees(path.string(), held_registry);
+    CompactGenes parsed;
+    assert(read_compact_genes(path.string(), parsed_registry, parsed));
+    assert(parsed_registry.names == held_registry.names && parsed.size() == held.size());
+    for (size_t t = 0; t < held.size(); ++t) {
+        Tree rebuilt;
+        parsed.tree(t, rebuilt);
+        const Tree &x = held[t];
+        assert(rebuilt.root == x.root && rebuilt.leaves == x.leaves && !rebuilt.scoped &&
+               rebuilt.missing.empty() && rebuilt.nodes.size() == x.nodes.size());
+        for (size_t i = 0; i < x.nodes.size(); ++i) {
+            const Node &a = rebuilt.nodes[i], &b = x.nodes[i];
+            assert(a.parent == b.parent && a.child == b.child && a.next == b.next &&
+                   a.taxon == b.taxon && a.lo == b.lo && a.hi == b.hi && a.event == b.event);
+        }
+    }
+    const CompactGeneTrees source(parsed);
+    Config cfg;
+    cfg.quiet = true;
+    cfg.compute = Config::CPU;
+    cfg.threads = 4;
+    cfg.rounds = 2;
+    for (Intersection mode : {Intersection::I1, Intersection::I2}) {
+        const Observations a = build_observations(held, mode, 4);
+        const Observations b = build_observations(source, mode, 4);
+        assert(a.child_sets == b.child_sets && a.partitions.size() == b.partitions.size() &&
+               a.sets.records.size() == b.sets.records.size());
+        for (size_t p = 0; p < a.partitions.size(); ++p)
+            assert(a.partitions[p].offset == b.partitions[p].offset &&
+                   a.partitions[p].children == b.partitions[p].children &&
+                   a.partitions[p].frequency == b.partitions[p].frequency);
+        for (Id set = 0; set < a.sets.records.size(); ++set)
+            assert(a.sets.member_ids(set) == b.sets.member_ids(set));
+    }
+    const CompactComponents x = compact_disco(held, taxa, Scope::DUPLICATION, "test", cfg);
+    const CompactComponents y =
+        compact_disco(source, parsed.leaves, taxa, Scope::DUPLICATION, "test", cfg);
+    assert(x.leaf_off == y.leaf_off && x.taxa == y.taxa && x.shape == y.shape &&
+           x.scope_tree == y.scope_tree && x.scope_lo == y.scope_lo && x.scope_hi == y.scope_hi);
+    DenseForest dx, dy;
+    assert(make_dense_forest(held, taxa, 4, dx) && make_dense_forest(source, taxa, 4, dy));
+    assert(dx.offsets == dy.offsets && dx.species == dy.species && dx.gaps == dy.gaps);
+    assert(dx.species.owned() && dy.species.owned());
+    // The forest shares the species in leaf order when they are the same.
+    DenseForest dz;
+    const std::shared_ptr<const std::vector<Id>> leaf_species(parsed.leaves, &parsed.leaves->species);
+    assert(make_dense_forest(source, taxa, 4, dz, &parsed.leaves->offsets, leaf_species));
+    assert(!dz.species.owned() && dz.species.data() == parsed.leaves->species.data());
+    assert(dz.offsets == dx.offsets && dz.species == dx.species && dz.gaps == dx.gaps);
+    assert(dz.bytes() + 4 * dx.species.size() == dx.bytes());
+    std::vector<uint64_t> shifted = parsed.leaves->offsets;
+    shifted.back() += 1;
+    DenseForest dw;
+    assert(make_dense_forest(source, taxa, 4, dw, &shifted, leaf_species) && dw.species.owned());
+    for (Intersection mode : {Intersection::I1, Intersection::I2}) {
+        cfg.intersection = mode;
+        const auto expected = generate_s6(held, held_registry, cfg);
+        CompactGenes copy;
+        assert(read_compact_genes(path.string(), parsed_registry = Registry{}, copy));
+        const auto streamed = generate_s6(std::move(copy), parsed_registry, cfg);
+        assert(expected.size() == streamed.size());
+        for (size_t r = 0; r < expected.size(); ++r)
+            assert(newick(expected[r], held_registry) == newick(streamed[r], parsed_registry));
+    }
+    // A polytomy anywhere: no compact form, nothing kept.
+    write(text + "((t1,t2,t3),t4);\n");
+    Registry other;
+    assert(!read_compact_genes(path.string(), other, parsed) && parsed.size() == 0);
+    std::filesystem::remove(path);
 }
 
 void check_group_matrices() {
@@ -679,6 +904,8 @@ int main() {
     check_group_matrices();
     check_parallel_group_matrices();
     check_shared_colour_state();
+    check_encoded_colour_index();
+    check_streamed_parse();
     check_completion_streaming();
     check_compact_components();
     assert(compact_trials == 40);
@@ -695,5 +922,5 @@ int main() {
     check_full_path(Intersection::I2);
     std::cout << "S3 tests passed: insertion deltas, multicopy/polytomy colour scores (serial and shared state), "
                  "one-pass and parallel group matrices, completion-join admission, bounded streaming, "
-                 "parallel group UPGMA, compact DISCO components and gene trees, observation reuse, >100-species rounds and thread determinism\n";
+                 "parallel group UPGMA, compact DISCO components and gene trees, encoded colour index, streamed compact parse, observation reuse, >100-species rounds and thread determinism\n";
 }

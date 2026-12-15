@@ -111,15 +111,10 @@ size_t budget(const Config &cfg, int cap_mb = 0) {
     return bytes;
 }
 size_t placement_budget(const Config &cfg) {
-    // S3's default placement path may use free VRAM rather than the old fixed
-    // 512 MiB ceiling. Leave the occupancy policy of S1/S2 and non-placement
-    // CUDA stages unchanged; an explicit user occupancy factor still wins.
-    if (cfg.mode == 3 && cfg.gpu_treewalk_cap_mb == 0 &&
-        !cfg.option("--gpu-vram-occupancy-factor")) {
-        Config placement = cfg;
-        placement.gpu_occupancy = 1.0;
-        return budget(placement);
-    }
+    // S3's placements take the share of free VRAM that the other CUDA stages
+    // take (--gpu-vram-occupancy-factor, 0.75 by default) rather than all of
+    // it: at 100K species a fuller device saves only one tree chunk a round,
+    // with no measurable gain in time.
     return budget(cfg, cfg.gpu_treewalk_cap_mb);
 }
 size_t similarity_budget(const Config &cfg) {
