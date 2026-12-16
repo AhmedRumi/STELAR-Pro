@@ -5,14 +5,17 @@
 #include "stelar/core.hpp"
 #include "stelar/sparse_placement.hpp"
 #include "stelar/dense_placement.hpp"
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <numeric>
 #include <queue>
 #include <sstream>
+#include <unordered_set>
 
 namespace stelar {
 namespace {
@@ -109,6 +112,16 @@ size_t budget(const Config &cfg, int cap_mb = 0) {
     if (bytes < (size_t(1) << 20))
         throw CudaMemoryError("less than 1 MiB available within CUDA memory budget");
     return bytes;
+}
+// One compact or flat weight layout may take half the budget.
+// STELAR_COMPACT_LIMIT_MB lowers that share (tests use it to force the tiled
+// path on small inputs).
+size_t compact_limit(const Config &cfg) {
+    size_t limit = budget(cfg) / 2;
+    if (const char *mb = std::getenv("STELAR_COMPACT_LIMIT_MB"))
+        limit = std::min(limit, multiply_size(size_t(std::strtoull(mb, nullptr, 10)),
+                                              size_t(1) << 20));
+    return limit;
 }
 size_t placement_budget(const Config &cfg) {
     // S3's placements take the share of free VRAM that the other CUDA stages
@@ -687,7 +700,50 @@ struct PackedCompact {
     // which halves the rows the kernel reads at random.
     bool share_identical = false;
     std::unordered_map<uint64_t, std::vector<std::pair<const IndexedTree *, Id>>> same_order;
+    // What the two maps gained, so that the tiled path can drop one batch of
+    // candidate trees and keep the gene trees packed before it.
+    std::vector<const IndexedTree *> added_keys;
+    std::vector<uint64_t> added_orders;
+    struct Mark {
+        size_t trees, leaves, previous, positions, inverse, candidates, parts, keys, orders;
+    };
     explicit PackedCompact(size_t n, bool share = false) : taxa(n), share_identical(share) {}
+    Mark mark() const {
+        return {trees.size(), leaves.size(), previous.size(), positions.size(), inverse.size(),
+                candidates.size(), parts.size(), added_keys.size(), added_orders.size()};
+    }
+    void rollback(const Mark &m) {
+        for (size_t i = m.keys; i < added_keys.size(); ++i)
+            tree_ids.erase(added_keys[i]);
+        for (size_t i = added_orders.size(); i-- > m.orders;) {
+            auto found = same_order.find(added_orders[i]);
+            found->second.pop_back();
+            if (found->second.empty())
+                same_order.erase(found);
+        }
+        added_keys.resize(m.keys);
+        added_orders.resize(m.orders);
+        trees.resize(m.trees);
+        leaves.resize(m.leaves);
+        previous.resize(m.previous);
+        positions.resize(m.positions);
+        inverse.resize(m.inverse);
+        candidates.resize(m.candidates);
+        parts.resize(m.parts);
+    }
+    // The bytes append_tree adds for a tree not packed yet (an upper bound when
+    // an identical tree is already packed).
+    static size_t tree_bytes(const IndexedTree &t, size_t taxa) {
+        size_t ids = t.leaves.size() + taxa;
+        if (t.leaves.size() != t.taxa.size())
+            ids += t.previous.size();
+        for (size_t row = 0; row < t.taxa.size(); ++row) {
+            const uint32_t copies = t.offsets[row + 1] - t.offsets[row];
+            if (copies > 1)
+                ids += 1 + copies;
+        }
+        return sizeof(CompactTree) + ids * sizeof(Id);
+    }
     Id append_tree(const std::shared_ptr<const IndexedTree> &owner) {
         const IndexedTree *key = owner.get();
         auto found = tree_ids.find(key);
@@ -701,13 +757,17 @@ struct PackedCompact {
             for (const auto &known : same_order[hash])
                 if (known.first->leaves == t.leaves) {
                     tree_ids.emplace(key, known.second);
+                    added_keys.push_back(key);
                     return known.second;
                 }
         }
         Id id = static_cast<Id>(trees.size());
         tree_ids.emplace(key, id);
-        if (share_identical)
+        added_keys.push_back(key);
+        if (share_identical) {
             same_order[hash].emplace_back(&t, id);
+            added_orders.push_back(hash);
+        }
         // The high bit marks a duplicate-row offset. Very large trees use the
         // general exact indexed kernel instead of truncating positions.
         if (t.leaves.size() >= duplicate_row_flag)
@@ -1129,7 +1189,7 @@ bool flat_single_copy_weights(PackedCompact &packed, bool wide, const Config &cf
     const size_t rows = multiply_size(trees, taxa);
     const size_t bytes = multiply_size(rows, 2 * sizeof(Id)) +
         multiply_size(packed.candidates.size() + packed.parts.size(), sizeof(FlatBip));
-    if (bytes > budget(cfg) / 2)
+    if (bytes > compact_limit(cfg))
         return false;
     std::vector<Id> order(rows, none);
     for (size_t t = 0; t < trees; ++t) {
@@ -1259,7 +1319,7 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
     // and both sizes only grow while packing. Give up as soon as neither can
     // fit, instead of after packing every tree (one inverse row of n species
     // per tree: about 100 GB of host memory for 100K species in S2).
-    const size_t limit = budget(cfg) / 2;
+    const size_t limit = compact_limit(cfg);
     auto cannot_fit = [&] {
         if (packed.bytes() <= limit)
             return false;
@@ -1270,17 +1330,33 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
             multiply_size(packed.candidates.size() + packed.parts.size(), sizeof(FlatBip));
         return flat > limit;
     };
-    for (Id id : ids) {
-        const auto &s = space.splits[id];
+    auto mib = [](size_t bytes) { return std::to_string(bytes >> 20) + " MiB"; };
+    auto layout = [&] {
+        return "limit " + mib(limit) + "; " + std::to_string(packed.trees.size()) +
+            " trees, inverse rows " + mib(packed.inverse.size() * sizeof(Id)) + ", leaves " +
+            mib(packed.leaves.size() * sizeof(Id)) + ", previous " +
+            mib(packed.previous.size() * sizeof(Id)) + ", duplicate rows " +
+            mib(packed.positions.size() * sizeof(Id)) + ", candidates " +
+            mib(packed.candidates.size() * sizeof(CompactBip)) + ", partitions " +
+            mib(packed.parts.size() * sizeof(CompactPart));
+    };
+    auto too_large = [&](const char *stage, size_t done, size_t total) {
+        return CudaMemoryError(std::string("compact I2 forest exceeds CUDA budget at ") + stage +
+                               " " + std::to_string(done) + "/" + std::to_string(total) +
+                               " (" + layout() + ")");
+    };
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const auto &s = space.splits[ids[i]];
         packed.candidates.push_back(packed.bip(space.sets, s.left, s.right));
         if (cannot_fit())
-            throw CudaMemoryError("compact I2 forest exceeds CUDA budget");
+            throw too_large("candidate", i + 1, ids.size());
     }
-    for (const auto &p : obs.partitions) {
+    for (size_t i = 0; i < obs.partitions.size(); ++i) {
+        const auto &p = obs.partitions[i];
         const CompactBip bip =
             packed.bip(obs.sets, obs.child_sets[p.offset], obs.child_sets[p.offset + 1]);
         if (cannot_fit())
-            throw CudaMemoryError("compact I2 forest exceeds CUDA budget");
+            throw too_large("partition", i + 1, obs.partitions.size());
         // Two children of at most one leaf each (a cherry) hold no triplet.
         if (s2_s3 && bip.left_hi - bip.left_lo < 2 && bip.right_hi - bip.right_lo < 2)
             continue;
@@ -1299,8 +1375,10 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
         }
         return result;
     }
-    if (packed.bytes() > budget(cfg) / 2)
-        throw CudaMemoryError("compact I2 forest exceeds CUDA budget");
+    if (packed.bytes() > limit)
+        throw too_large("upload", ids.size(), ids.size());
+    if (std::getenv("STELAR_LOG_PACK"))
+        log(cfg, "CUDA compact I2 layout: " + layout());
     DeviceCompact device;
     device.upload(packed);
     const bool by_block = ids.size() < 8192;
@@ -1343,6 +1421,211 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
     }
     return result;
 }
+// The one-piece compact layout holds an inverse row of n species for every
+// tree it packs. With duplications, S2's candidate splits come from DISCO
+// components, one tree each, so these rows grow with the square of n (about
+// 65 GB at 100K species) although each candidate needs only the trees of its
+// own two sides. When the layout does not fit, the candidates are scored in
+// batches that pack only the trees they use, and when the gene trees alone do
+// not fit, their partitions are batched as well. A weight is an integer sum of
+// the same exact pair values over all partitions, so the batches add up to the
+// one-piece weights exactly.
+std::vector<Score> tiled_compact_i2_weights(const CandidateSpace &space,
+    const Observations &obs, const std::vector<Id> &ids, const Config &cfg) {
+    const auto started = std::chrono::steady_clock::now();
+    const bool s2_s3 = cfg.mode == 2 || cfg.mode == 3;
+    const size_t taxa = space.taxa, limit = compact_limit(cfg);
+    auto tree_of = [](const SetPool &pool, Id set) {
+        return pool.indexed_trees[pool.range_records[set].tree].get();
+    };
+    // The partitions the one-piece path keeps, and its 64-bit decision.
+    std::vector<uint32_t> kept;
+    kept.reserve(obs.partitions.size());
+    Score bound = 0;
+    bool fits_64 = true;
+    for (size_t i = 0; i < obs.partitions.size(); ++i) {
+        const auto &p = obs.partitions[i];
+        const auto &a = obs.sets.range_records[obs.child_sets[p.offset]];
+        const auto &b = obs.sets.range_records[obs.child_sets[p.offset + 1]];
+        if (s2_s3 && a.hi - a.lo < 2 && b.hi - b.lo < 2)
+            continue; // a cherry holds no triplet
+        kept.push_back(static_cast<uint32_t>(i));
+        if (fits_64) {
+            const Score x = a.hi - a.lo, y = b.hi - b.lo;
+            bound += x * y * (x + y - 2) * p.frequency;
+            fits_64 = bound <= Score(LLONG_MAX);
+        }
+    }
+    const bool wide = cfg.score_type == "int128" || cfg.score_type == "i128" ||
+                      cfg.score_type == "exact" ||
+                      (s2_s3 ? !fits_64 : maximum_two_score(obs, space.taxa) > Score(LLONG_MAX));
+    // Candidates ordered by their trees, so that a batch shares its trees.
+    std::vector<uint32_t> order(ids.size());
+    {
+        std::vector<uint64_t> key(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto &s = space.splits[ids[i]];
+            const uint64_t a = space.sets.range_records[s.left].tree;
+            const uint64_t b = space.sets.range_records[s.right].tree;
+            key[i] = std::min(a, b) << 32 | std::max(a, b);
+        }
+        std::iota(order.begin(), order.end(), 0u);
+        std::stable_sort(order.begin(), order.end(),
+                         [&](uint32_t x, uint32_t y) { return key[x] < key[y]; });
+    }
+    auto part_trees = [&](size_t k, const IndexedTree *(&t)[2]) {
+        const auto &p = obs.partitions[kept[k]];
+        t[0] = tree_of(obs.sets, obs.child_sets[p.offset]);
+        t[1] = tree_of(obs.sets, obs.child_sets[p.offset + 1]);
+    };
+    auto candidate_trees = [&](size_t k, const IndexedTree *(&t)[2]) {
+        const auto &s = space.splits[ids[order[k]]];
+        t[0] = tree_of(space.sets, s.left);
+        t[1] = tree_of(space.sets, s.right);
+    };
+    // Greedy batches in the given order within `share` bytes; returns the batch
+    // ends, and the largest batch's bytes through `most`.
+    auto plan = [&](size_t count, auto trees_of, size_t item_bytes, size_t share, size_t &most,
+                    const char *what) {
+        std::vector<size_t> ends;
+        std::unordered_set<const IndexedTree *> seen;
+        size_t bytes = 0;
+        most = 0;
+        for (size_t k = 0; k < count; ++k) {
+            const IndexedTree *t[2];
+            trees_of(k, t);
+            auto extra = [&] {
+                size_t e = item_bytes;
+                if (!seen.count(t[0]))
+                    e += PackedCompact::tree_bytes(*t[0], taxa);
+                if (t[1] != t[0] && !seen.count(t[1]))
+                    e += PackedCompact::tree_bytes(*t[1], taxa);
+                return e;
+            };
+            size_t e = extra();
+            if (bytes && bytes + e > share) {
+                ends.push_back(k);
+                most = std::max(most, bytes);
+                bytes = 0;
+                seen.clear();
+                e = extra();
+            }
+            if (e > share)
+                throw CudaMemoryError(std::string("one ") + what +
+                                      " exceeds its share of the compact I2 tile budget");
+            bytes += e;
+            seen.insert(t[0]);
+            seen.insert(t[1]);
+        }
+        ends.push_back(count);
+        most = std::max(most, bytes);
+        return ends;
+    };
+    size_t obs_total = 0, cand_total = 0, obs_most = 0, cand_most = 0;
+    plan(kept.size(), part_trees, sizeof(CompactPart), SIZE_MAX, obs_total, "partition");
+    plan(order.size(), candidate_trees, sizeof(CompactBip), SIZE_MAX, cand_total, "candidate");
+    // The gene-tree side stays in one piece whenever it leaves a quarter of the
+    // budget to the candidates; otherwise the two sides share the budget.
+    size_t obs_share, cand_share;
+    if (obs_total + std::min(cand_total, limit / 4) <= limit) {
+        obs_share = obs_total;
+        cand_share = limit - obs_total;
+    } else {
+        cand_share = std::min(cand_total, limit / 2);
+        obs_share = limit - cand_share;
+    }
+    const auto obs_ends =
+        plan(kept.size(), part_trees, sizeof(CompactPart), obs_share, obs_most, "partition");
+    const auto cand_ends =
+        plan(order.size(), candidate_trees, sizeof(CompactBip), cand_share, cand_most, "candidate");
+    auto mib = [](size_t bytes) { return std::to_string(bytes >> 20) + " MiB"; };
+    log(cfg, "CUDA compact I2 in tiles: " + std::to_string(cand_ends.size()) +
+                 " candidate batch(es) x " + std::to_string(obs_ends.size()) +
+                 " partition batch(es) within " + mib(limit) + " (gene-tree side " +
+                 mib(obs_total) + ", candidate side " + mib(cand_total) + "), " +
+                 (wide ? "128-bit sums" : "64-bit sums"));
+    std::vector<Score> sums(ids.size(), 0);
+    double kernels = 0;
+    size_t tile = 0;
+    const size_t tiles = obs_ends.size() * cand_ends.size();
+    for (size_t ob = 0, ob_begin = 0; ob < obs_ends.size(); ob_begin = obs_ends[ob++]) {
+        PackedCompact packed(taxa, s2_s3);
+        packed.parts.reserve(obs_ends[ob] - ob_begin);
+        for (size_t k = ob_begin; k < obs_ends[ob]; ++k) {
+            const auto &p = obs.partitions[kept[k]];
+            packed.parts.push_back(
+                {packed.bip(obs.sets, obs.child_sets[p.offset], obs.child_sets[p.offset + 1]),
+                 p.frequency});
+        }
+        const auto gene_side = packed.mark();
+        for (size_t cb = 0, cb_begin = 0; cb < cand_ends.size(); cb_begin = cand_ends[cb++]) {
+            const size_t count = cand_ends[cb] - cb_begin;
+            packed.candidates.reserve(count);
+            for (size_t k = cb_begin; k < cand_ends[cb]; ++k) {
+                const auto &s = space.splits[ids[order[k]]];
+                packed.candidates.push_back(packed.bip(space.sets, s.left, s.right));
+            }
+            if (packed.bytes() > limit)
+                throw CudaMemoryError("compact I2 tile exceeds its planned budget");
+            const auto launched = std::chrono::steady_clock::now();
+            {
+                DeviceCompact device;
+                device.upload(packed);
+                const bool by_block = count < 8192;
+                const unsigned blocks = static_cast<unsigned>(
+                    by_block ? count : (count + block_size - 1) / block_size);
+                if (wide) {
+                    DeviceArray<U128> scores(count);
+                    if (s2_s3)
+                        launch_compact<true, true>(device, by_block, blocks, count,
+                                                   packed.parts.size(), scores.data());
+                    else
+                        launch_compact<true, false>(device, by_block, blocks, count,
+                                                    packed.parts.size(), scores.data());
+                    check(cudaGetLastError(), "launch tiled compact I2 128-bit weights");
+                    std::vector<U128> host(count);
+                    scores.download(host.data(), host.size());
+                    for (size_t k = 0; k < count; ++k)
+                        sums[order[cb_begin + k]] += (Score(host[k].hi) << 64) | host[k].lo;
+                } else {
+                    DeviceArray<U64> scores(count);
+                    if (s2_s3)
+                        launch_compact<false, true>(device, by_block, blocks, count,
+                                                    packed.parts.size(), scores.data());
+                    else
+                        launch_compact<false, false>(device, by_block, blocks, count,
+                                                     packed.parts.size(), scores.data());
+                    check(cudaGetLastError(), "launch tiled compact I2 64-bit weights");
+                    std::vector<U64> host(count);
+                    scores.download(host.data(), host.size());
+                    for (size_t k = 0; k < count; ++k)
+                        sums[order[cb_begin + k]] += host[k];
+                }
+            }
+            const double seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - launched).count();
+            kernels += seconds;
+            ++tile;
+            if (tiles <= 64 || tile % 16 == 0 || tile == tiles)
+                log(cfg, "CUDA compact I2 tile " + std::to_string(tile) + "/" +
+                             std::to_string(tiles) + ": " + std::to_string(count) +
+                             " candidates, " + std::to_string(packed.parts.size()) +
+                             " partitions, " + mib(packed.bytes()) + ", " +
+                             std::to_string(seconds) + " s");
+            packed.rollback(gene_side);
+        }
+    }
+    for (auto &score : sums) {
+        if (score & 1)
+            throw std::runtime_error("nonintegral doubled tiled compact I2 CUDA triplet weight");
+        score >>= 1;
+    }
+    log(cfg, "CUDA compact I2 tiles: " + std::to_string(tiles) + " in " +
+                 std::to_string(std::chrono::duration<double>(
+                                    std::chrono::steady_clock::now() - started).count()) +
+                 " s, device " + std::to_string(kernels) + " s");
+    return sums;
+}
 std::vector<Score> indexed_cuda_weights(const CandidateSpace &space, const Observations &obs,
                                        const std::vector<Id> &ids, const Config &cfg) {
     std::vector<Score> result(ids.size());
@@ -1354,7 +1637,14 @@ std::vector<Score> indexed_cuda_weights(const CandidateSpace &space, const Obser
         try {
             return compact_i2_cuda_weights(space, obs, ids, cfg);
         } catch (const CudaMemoryError &e) {
-            log(cfg, std::string("CUDA compact I2 exceeds memory budget; using exact indexed CUDA path: ") + e.what());
+            log(cfg, std::string("CUDA compact I2 does not fit in one piece; scoring it in tiles: ") +
+                         e.what());
+        }
+        try {
+            return tiled_compact_i2_weights(space, obs, ids, cfg);
+        } catch (const CudaMemoryError &e) {
+            log(cfg, std::string("CUDA compact I2 tiles do not fit; using exact indexed CUDA path: ") +
+                         e.what());
         }
     }
     Score bound = maximum_two_score(obs, space.taxa);
