@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <sstream>
@@ -689,27 +690,88 @@ class CompactGeneTrees final : public GeneTrees {
     }
 };
 
-// The trees of a file straight into compact form, one at a time, with the
-// species registered in read_trees' order. False at the first tree that is
-// not binary, leaving `out` empty; the caller then reads the file again with
+// The trees of a file straight into compact form, with the species
+// registered in read_trees' order. False at the first tree that is not
+// binary, leaving `out` empty; the caller then reads the file again with
 // read_trees into a fresh registry.
-inline bool read_compact_genes(const std::string &path, Registry &registry, CompactGenes &out) {
+//
+// Windows of trees are parsed in parallel, each tree into a registry of its
+// own (local identifiers in order of first appearance in the tree), and its
+// names are looked up in the shared registry as it stood before the window.
+// The names not there yet are then added in tree order and, within a tree,
+// in local order: exactly the order in which parsing the trees one after
+// another would add them, so every species identifier is the same.
+inline bool read_compact_genes(const std::string &path, Registry &registry, CompactGenes &out,
+                               int threads = 1) {
     out = CompactGenes{};
     auto species = std::make_shared<LeafSpecies>();
-    bool binary = true;
-    read_trees_each(path, registry, [&](Tree &&gene) {
-        if (!out.append(gene)) {
-            binary = false;
-            return false;
+    std::ifstream f(path, std::ios::binary);
+    if (!f)
+        throw std::runtime_error("Cannot open tree file: " + path);
+    TreeTexts texts(f);
+    // At most `threads` trees (64) and about 1 GiB of text are held at once.
+    const size_t window = size_t(std::max(1, std::min(threads, 64)));
+    constexpr size_t window_bytes = size_t(1) << 30;
+    size_t count = 0;
+    bool more = true;
+    while (more) {
+        std::vector<std::string> batch;
+        size_t bytes = 0;
+        while (batch.size() < window && bytes < window_bytes) {
+            std::string text;
+            if (!texts.next(text)) {
+                more = false;
+                if (text.find_first_not_of(" \r\n\t") != std::string::npos)
+                    batch.push_back(std::move(text));
+                break;
+            }
+            bytes += text.size();
+            batch.push_back(std::move(text));
         }
-        species->species.insert(species->species.end(), gene.leaves.begin(), gene.leaves.end());
-        species->offsets.push_back(species->species.size());
-        return true;
-    });
-    if (!binary) {
-        out = CompactGenes{};
-        return false;
+        count += batch.size();
+        std::vector<Tree> trees(batch.size());
+        std::vector<std::vector<std::string>> names(batch.size());
+        std::vector<std::vector<Id>> global(batch.size());
+        // A tree that fails to parse fails when its turn comes, after the
+        // trees before it, as when they are parsed one after another.
+        std::vector<std::exception_ptr> failed(batch.size());
+        parallel_for(batch.size(), threads, [&](size_t i) {
+            try {
+                Registry local;
+                trees[i] = parse_newick(batch[i], local, true, true);
+                names[i] = std::move(local.names);
+            } catch (...) {
+                failed[i] = std::current_exception();
+            }
+            std::string().swap(batch[i]);
+            global[i].resize(names[i].size());
+            for (size_t k = 0; k < names[i].size(); ++k)
+                global[i][k] = registry.find(names[i][k]);
+        });
+        for (size_t i = 0; i < trees.size(); ++i) {
+            if (failed[i])
+                std::rethrow_exception(failed[i]);
+            for (size_t k = 0; k < names[i].size(); ++k)
+                if (global[i][k] == none)
+                    global[i][k] = registry.add(names[i][k]);
+            std::vector<std::string>().swap(names[i]);
+            Tree &gene = trees[i];
+            for (Node &node : gene.nodes)
+                if (node.child == none && node.taxon != none)
+                    node.taxon = global[i][node.taxon];
+            for (Id &leaf : gene.leaves)
+                leaf = global[i][leaf];
+            if (!out.append(gene)) {
+                out = CompactGenes{};
+                return false;
+            }
+            species->species.insert(species->species.end(), gene.leaves.begin(), gene.leaves.end());
+            species->offsets.push_back(species->species.size());
+            gene = Tree{};
+        }
     }
+    if (!count)
+        throw std::invalid_argument("Empty gene tree file");
     out.shape.resize((out.node_off.back() + 63) / 64, 0);
     out.events.resize((out.inner_off.back() + 63) / 64, 0);
     out.shape.shrink_to_fit();

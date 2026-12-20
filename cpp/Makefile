@@ -20,7 +20,7 @@ $(BUILD)/s4.o: include/stelar/compact.hpp
 $(BUILD)/cuda_stub.o: include/stelar/dense_placement.hpp
 $(BUILD)/test_preprocessing: test/test_preprocessing.cpp include/stelar/preprocessing.hpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $(filter-out include/stelar/preprocessing.hpp,$^) -o $@
-$(BUILD)/cuda.o: cuda/backend.cu cuda/placement.cuh cuda/dense_placement.cuh cuda/glibc_math_compat.hpp include/stelar/core.hpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp | $(BUILD)
+$(BUILD)/cuda.o: cuda/backend.cu include/stelar/compact_tiles.hpp cuda/placement.cuh cuda/dense_placement.cuh cuda/glibc_math_compat.hpp include/stelar/core.hpp include/stelar/sparse_placement.hpp include/stelar/dense_placement.hpp | $(BUILD)
 	$(NVCC) -std=c++17 -O3 -lineinfo -arch=$(CUDA_ARCH) -Xcompiler=-include,$(abspath cuda/glibc_math_compat.hpp) $(CPPFLAGS) -c $< -o $@
 bin/stelar-pro-cpp-cpu: $(OBJECTS) $(BUILD)/main.o $(BUILD)/cuda_stub.o | bin
 	$(CXX) $(CXXFLAGS) $^ -o $@
@@ -30,8 +30,9 @@ $(BUILD)/test_s4: test/test_s4.cpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ -o $@
 $(BUILD)/test_core: test/test_core.cpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ -o $@
+$(BUILD)/test_indexed $(BUILD)/test_indexed_cuda: include/stelar/compact_tiles.hpp
 $(BUILD)/test_indexed: test/test_indexed.cpp $(OBJECTS) $(BUILD)/cuda_stub.o | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $^ -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $(filter-out include/stelar/compact_tiles.hpp,$^) -o $@
 $(BUILD)/test_indexed_cuda: test/test_indexed.cpp $(OBJECTS) $(BUILD)/cuda.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG -c $< -o $(BUILD)/test_indexed_cuda.o
 	$(NVCC) -std=c++17 -Xcompiler=-pthread $(BUILD)/test_indexed_cuda.o $(OBJECTS) $(BUILD)/cuda.o -o $@

@@ -394,6 +394,10 @@ void check_dense_placement(Intersection mode, bool gpu) {
             const auto again = device->evaluate(reversed);
             for (size_t q = 0; q < queries.size(); ++q)
                 assert(again[q] == dense[queries.size() - 1 - q]);
+            assert(device->evaluate_reused(queries) == dense);
+            const auto &reused = device->evaluate_reused(reversed);
+            for (size_t q = 0; q < queries.size(); ++q)
+                assert(reused[q] == dense[queries.size() - 1 - q]);
         }
     }
     Registry registry;
@@ -441,6 +445,20 @@ void check_dense_chunks() {
         }
         assert(device->evaluate({queries.back(), queries.front()}) ==
                (std::vector<std::vector<PlacementNodeTotals>>{expected.back(), expected.front()}));
+        // Reused rows: batches that grow and shrink, forwards and backwards
+        // across the passes.
+        for (size_t step : {size_t(97), size_t(13), size_t(200), size_t(1)})
+            for (int backwards = 0; backwards < 2; ++backwards)
+                for (size_t at = 0; at < queries.size(); at += step) {
+                    const size_t begin = backwards ? queries.size() - std::min(queries.size(), at + step)
+                                                   : at;
+                    const size_t end = backwards ? queries.size() - at : std::min(queries.size(), at + step);
+                    const auto &scores = device->evaluate_reused(
+                        std::vector<Id>(queries.begin() + begin, queries.begin() + end));
+                    assert(scores.size() == end - begin);
+                    for (size_t q = begin; q < end; ++q)
+                        assert(scores[q - begin] == expected[q]);
+                }
     }
 }
 } // namespace

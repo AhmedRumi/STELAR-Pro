@@ -3,9 +3,110 @@
 #include <functional>
 #include <iostream>
 #include <random>
+#include <sstream>
+
+// The texts (and the error, if any) that a scanner yields for an input.
+static std::vector<std::string> family_texts_old(const std::string &input) {
+    std::vector<std::string> out;
+    std::istringstream in(input);
+    std::string text;
+    try {
+        while (stelar::preprocessing::next_family(in, text))
+            out.push_back(text);
+        out.push_back("END");
+    } catch (const std::invalid_argument &error) {
+        out.push_back(std::string("THROW ") + error.what());
+    }
+    return out;
+}
+static std::vector<std::string> family_texts_new(const std::string &input, size_t bytes) {
+    std::vector<std::string> out;
+    std::istringstream in(input);
+    stelar::preprocessing::FamilyTexts texts(in, bytes);
+    std::string text;
+    try {
+        while (texts.next(text))
+            out.push_back(text);
+        out.push_back("END");
+    } catch (const std::invalid_argument &error) {
+        out.push_back(std::string("THROW ") + error.what());
+    }
+    return out;
+}
+// read_trees_each's character loop as it was, returning the texts it parsed.
+static std::vector<std::string> tree_texts_old(const std::string &input) {
+    std::vector<std::string> out;
+    std::istringstream f(input);
+    std::string s;
+    char c;
+    bool quoted = false;
+    int comment = 0;
+    while (f.get(c)) {
+        s += c;
+        if (c == '\'' && !comment) {
+            if (quoted && f.peek() == '\'') {
+                s += char(f.get());
+                continue;
+            }
+            quoted = !quoted;
+        }
+        if (!quoted) {
+            if (c == '[')
+                ++comment;
+            else if (c == ']')
+                --comment;
+            if (c == ';' && !comment) {
+                out.push_back(s);
+                s.clear();
+            }
+        }
+    }
+    out.push_back("REST " + s);
+    return out;
+}
+static std::vector<std::string> tree_texts_new(const std::string &input, size_t bytes) {
+    std::vector<std::string> out;
+    std::istringstream f(input);
+    stelar::TreeTexts texts(f, bytes);
+    std::string s;
+    while (texts.next(s))
+        out.push_back(s);
+    out.push_back("REST " + s);
+    return out;
+}
+static void check_buffered_scanners() {
+    std::vector<std::string> inputs{
+        "(a,b);\n((c,d)D,e);\r\n",
+        "('a;b':1,'c''d':2,a[foo[bar];]:3);(x,y);",
+        "(a,'b''';c'') ; trailing",
+        "[c1](a,b);[unclosed",
+        "(a,b)];(c,d);(e,f);",
+        "'x'';' (a,b);",
+        "((a,b);",
+        "(a,b));",
+        "",
+        "  \n\t",
+        "'''';'';(a,b);"};
+    std::mt19937 gen(99);
+    const std::string alphabet = "ab(),;'[] \nD:1";
+    for (int i = 0; i < 4000; ++i) {
+        std::string text;
+        for (int k = 0, length = int(gen() % 120); k < length; ++k)
+            text += alphabet[gen() % alphabet.size()];
+        inputs.push_back(text);
+    }
+    for (const auto &input : inputs) {
+        const auto families = family_texts_old(input), trees = tree_texts_old(input);
+        for (size_t bytes : {size_t(1), size_t(2), size_t(3), size_t(7), size_t(4096)}) {
+            assert(family_texts_new(input, bytes) == families);
+            assert(tree_texts_new(input, bytes) == trees);
+        }
+    }
+}
 
 int main(int argc, char **argv) {
     using namespace stelar::preprocessing;
+    check_buffered_scanners();
     static_assert(family_work_admission_bytes == (256ULL << 20));
     for (auto [requested, expected] : std::vector<std::pair<int, int>>{
              {0, 1}, {1, 1}, {8, 8}, {28, 28}, {32, 32}, {64, 32}})

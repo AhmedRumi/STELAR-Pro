@@ -1,4 +1,6 @@
 #include "stelar/core.hpp"
+#include "stelar/compact_tiles.hpp"
+#include <cstdlib>
 #include <algorithm>
 #include <functional>
 #include <iostream>
@@ -511,6 +513,29 @@ void wide_score(bool gpu) {
         compare_cuda(space, o, cfg); // Auto must select exact >64-bit accumulation.
         cfg.score_type = "int128";
         compare_cuda(space, o, cfg);
+        // Forty-nine partitions, almost all above 64 bits on their own, share
+        // one width class, so the range-pruned kernel's lanes each carry a
+        // two-limb sum into the warp reduction.
+        Observations many(Intersection::I2);
+        for (Id cut = 100; cut < n / 2; cut += 100) {
+            const uint64_t offset = many.child_sets.size();
+            many.child_sets.push_back(range_set(many.sets, tree, {{0, cut}}));
+            many.child_sets.push_back(range_set(many.sets, tree, {{cut, n}}));
+            many.partitions.push_back({offset, 2, UINT32_MAX});
+        }
+        ensure(split_weight(space.sets, left, right, many) > Score(UINT64_MAX) * 32,
+               "wide pruned oracle must need several limbs per lane");
+        setenv("STELAR_COMPACT_KERNEL", "pruned", 1);
+        try {
+            for (const char *type : {"auto", "int128"}) {
+                cfg.score_type = type;
+                compare_cuda(space, many, cfg);
+            }
+        } catch (...) {
+            unsetenv("STELAR_COMPACT_KERNEL");
+            throw;
+        }
+        unsetenv("STELAR_COMPACT_KERNEL");
     }
     std::cout << "I2 true >64-bit rooted-triplet weight PASS (" << score_string(expected) << ")\n";
 }
@@ -652,6 +677,274 @@ void walk_weights(bool gpu, bool copies) {
               << " CUDA weights by walks, modes 2/3/1 (" << space.splits.size()
               << " splits) PASS\n";
 }
+// The gene-tree side of the tiled compact I2 weights (CPU only). Interning
+// puts a single species in the first family that has it and a shared clade in
+// the first family that formed it, so most partitions of family f pair an
+// early tree with f, and their stored order is unrelated to the trees. In that
+// order greedy batches reload most trees every batch; grouped by tree-block
+// pairs they stay within b(b+1)/2 + 1 batches, and every batch fits its share.
+void tile_plans() {
+    std::mt19937 random(20261220);
+    const Id trees = 60;
+    const size_t tree_bytes = 1000, item_bytes = 28;
+    std::vector<compact_tiles::Trees> pairs;
+    for (Id f = 1; f < trees; ++f) {
+        for (int k = 0; k < 30; ++k)
+            pairs.push_back({f, f});
+        for (int k = 0; k < 20; ++k)
+            pairs.push_back({0, f}); // a single species beside a clade of f
+        for (int k = 0; k < 10; ++k)
+            pairs.push_back({Id(random() % (1 + random() % f)), f}); // shared clades
+    }
+    pairs.push_back({7, 7}); // an item whose children share one tree
+    std::vector<Id> items(pairs.size());
+    std::iota(items.begin(), items.end(), 0);
+    std::shuffle(items.begin(), items.end(), random);
+    auto trees_of = [&](Id item) {
+        auto p = pairs[item];
+        return random() % 2 ? p : compact_tiles::Trees{p.second, p.first};
+    };
+    std::vector<compact_tiles::Trees> fixed(pairs.size());
+    for (Id i = 0; i < pairs.size(); ++i)
+        fixed[i] = trees_of(i); // children in either order, fixed per item
+    auto sides = [&](Id item) { return fixed[item]; };
+    const compact_tiles::Side side(trees, items, item_bytes, sides,
+                                   [&](Id) { return tree_bytes; });
+    ensure(side.total == trees * tree_bytes + items.size() * item_bytes, "tile side bytes");
+    auto check = [&](const std::vector<Id> &order, const std::vector<size_t> &ends,
+                     size_t share) {
+        size_t begin = 0;
+        for (size_t end : ends) {
+            std::set<Id> used;
+            for (size_t k = begin; k < end; ++k) {
+                used.insert(sides(order[k]).first);
+                used.insert(sides(order[k]).second);
+            }
+            ensure(used.size() * tree_bytes + (end - begin) * item_bytes <= share,
+                   "tile batch exceeds its share");
+            ensure(end > begin, "empty tile batch");
+            begin = end;
+        }
+        ensure(begin == order.size(), "tile batches cover every item");
+    };
+    ensure(side.batches(items, sides, side.total, "partition").size() == 1,
+           "a side that fits stays whole");
+    for (size_t share : {size_t(2500), size_t(6000), size_t(12000), size_t(25000)}) {
+        const auto plain = side.batches(items, sides, share, "partition");
+        check(items, plain, share);
+        auto grouped = items;
+        const size_t blocks = side.group_partitions(grouped, sides, share);
+        auto sorted = grouped;
+        std::sort(sorted.begin(), sorted.end());
+        for (Id i = 0; i < sorted.size(); ++i)
+            ensure(sorted[i] == i, "grouping is a permutation of the partitions");
+        const auto ends = side.batches(grouped, sides, share, "partition");
+        check(grouped, ends, share);
+        ensure(ends.size() <= blocks * (blocks + 1) / 2 + 1,
+               "grouped tile batches exceed the block-pair bound (" + std::to_string(ends.size()) +
+                   " batches, " + std::to_string(blocks) + " blocks, share " +
+                   std::to_string(share) + ")");
+        ensure(ends.size() * 4 < plain.size(),
+               "grouping must cut the stored-order batches (" + std::to_string(ends.size()) +
+                   " vs " + std::to_string(plain.size()) + ")");
+    }
+    bool refused = false;
+    try {
+        side.batches(items, sides, 1500, "partition"); // two trees and an item do not fit
+    } catch (const CudaMemoryError &) {
+        refused = true;
+    }
+    ensure(refused, "a share below one item's trees is refused");
+    {
+        // Trees 0 and 1 share a block, tree 2 (over half the share) is alone,
+        // and the three do not fit one batch. Items alternating between the
+        // partner trees 0 and 1 must still come in two runs, not 10,000.
+        const std::vector<size_t> sizes{9000000, 9000000, 20000000};
+        std::vector<compact_tiles::Trees> alternating;
+        for (int k = 0; k < 10000; ++k)
+            alternating.push_back({Id(k % 2), 2});
+        std::vector<Id> order(alternating.size());
+        std::iota(order.begin(), order.end(), 0);
+        auto pair_of = [&](Id item) { return alternating[item]; };
+        const compact_tiles::Side big(3, order, item_bytes, pair_of,
+                                      [&](Id t) { return sizes[t]; });
+        const size_t share = 37000000;
+        ensure(big.group_partitions(order, pair_of, share) == 2, "oversized tree is its own block");
+        const auto ends = big.batches(order, pair_of, share, "partition");
+        ensure(ends.size() <= 3, "partner trees within a block pair must stay together (" +
+                                     std::to_string(ends.size()) + " batches)");
+    }
+    std::cout << "Compact I2 tile plans: block-pair grouping within its bound PASS\n";
+}
+// Tiled compact I2 on the GPU with the gene-tree side split into several
+// batches (cross-tree partitions included) must give the exact weights.
+void tiled_weights(bool gpu) {
+    if (!gpu)
+        return;
+    std::mt19937 random(20261221);
+    Registry registry;
+    std::vector<std::string> names;
+    for (Id t = 0; t < 48; ++t) {
+        names.push_back("t" + std::to_string(t));
+        registry.add(names.back());
+    }
+    std::vector<Tree> genes;
+    for (int g = 0; g < 60; ++g) {
+        auto present = names;
+        if (g % 5 == 0)
+            present.resize(30 + g % 11);
+        if (g % 3 != 2)
+            for (int extra = 0; extra < 1 + g % 7; ++extra)
+                present.push_back(present[random() % present.size()]);
+        genes.push_back(parse_newick(random_newick(present, random), registry, false, false));
+    }
+    genes.push_back(genes[3]);
+    auto observations = build_observations(genes, Intersection::I2);
+    size_t cross = 0;
+    for (const auto &p : observations.partitions)
+        cross += observations.sets.range_records[observations.child_sets[p.offset]].tree !=
+                 observations.sets.range_records[observations.child_sets[p.offset + 1]].tree;
+    ensure(cross > 0, "tiled fixture needs partitions whose children lie in two trees");
+    CandidateSpace space(registry.size(), Intersection::I2);
+    for (int extra = 0; extra < 60; ++extra)
+        space.add_tree(parse_newick(random_newick(names, random), registry, false, false), true);
+    Config cfg;
+    cfg.threads = 4;
+    cfg.intersection = Intersection::I2;
+    cfg.compute = Config::GPU;
+    cfg.gpu_strict = true;
+    std::vector<Id> all(space.splits.size());
+    std::iota(all.begin(), all.end(), 0);
+    std::vector<Score> expected(all.size());
+    for (size_t i = 0; i < all.size(); ++i) {
+        const auto &s = space.splits[i];
+        expected[i] = split_weight(space.sets, s.left, s.right, observations);
+    }
+    size_t runs = 0, most = 0;
+    for (const char *limit : {"0.06", "0.03", "0.015"})
+        for (int mode : {3, 2, 1}) {
+            cfg.mode = mode;
+            setenv("STELAR_COMPACT_LIMIT_MB", limit, 1);
+            std::ostringstream captured;
+            auto *previous = std::cerr.rdbuf(captured.rdbuf());
+            std::vector<Score> actual;
+            try {
+                actual = cuda_weights(space, observations, all, cfg);
+            } catch (...) {
+                std::cerr.rdbuf(previous);
+                unsetenv("STELAR_COMPACT_LIMIT_MB");
+                throw;
+            }
+            std::cerr.rdbuf(previous);
+            unsetenv("STELAR_COMPACT_LIMIT_MB");
+            const std::string text = captured.str(), where = std::string(", limit ") + limit +
+                                                            " MiB, mode " + std::to_string(mode);
+            ensure(text.find("tiles do not fit") == text.npos, "tiles refused" + where + ":\n" + text);
+            const auto at = text.find(" partition batch(es)");
+            ensure(at != text.npos, "tiled path not taken" + where + ":\n" + text);
+            const auto from = text.rfind(' ', at - 1) + 1;
+            const size_t batches = std::stoul(text.substr(from, at - from));
+            most = std::max(most, batches);
+            for (size_t i = 0; i < all.size(); ++i)
+                ensure(actual[i] == expected[i],
+                       "tiled weight mismatch" + where + ", split " + std::to_string(i));
+            ++runs;
+        }
+    ensure(most > 2, "fixture never split the gene-tree side (" + std::to_string(most) +
+                         " partition batches at most)");
+    std::cout << "I2 tiled compact CUDA weights, gene-tree side in up to " << most
+              << " batches (" << cross << " cross-tree partitions), " << runs << " runs PASS\n";
+}
+// The range-pruned compact kernel on data where it skips most pairs: gene
+// trees whose clusters are intervals of a lightly shuffled species order (with
+// duplicated species placed beside their first copy), and candidate trees on
+// that order, the last of which sets the ranks. Every kernel, in one piece
+// and in tiles, must give the CPU oracle's weights.
+void pruned_weights(bool gpu) {
+    if (!gpu)
+        return;
+    std::mt19937 random(20261220);
+    Registry registry;
+    std::vector<std::string> names;
+    for (Id t = 0; t < 160; ++t) {
+        names.push_back("t" + std::to_string(t));
+        registry.add(names.back());
+    }
+    auto interval_newick = [&](const std::vector<std::string> &order) {
+        std::function<std::string(size_t, size_t)> build = [&](size_t lo, size_t hi) {
+            if (hi - lo == 1)
+                return order[lo];
+            const size_t cut = lo + 1 + random() % (hi - lo - 1);
+            return "(" + build(lo, cut) + "," + build(cut, hi) + ")";
+        };
+        return build(0, order.size()) + ";";
+    };
+    auto nearby = [&](std::vector<std::string> order, int swaps) {
+        for (int s = 0; s < swaps; ++s) {
+            const size_t at = random() % (order.size() - 3);
+            std::swap(order[at], order[at + 1 + random() % 3]);
+        }
+        return order;
+    };
+    std::vector<Tree> genes;
+    for (int g = 0; g < 50; ++g) {
+        auto order = nearby(names, 20);
+        if (g % 4 == 0)
+            order.erase(order.begin() + 40, order.begin() + 40 + g % 9); // incomplete
+        if (g % 3 != 2)
+            for (int extra = 0; extra < 1 + g % 6; ++extra) {
+                const size_t at = random() % order.size();
+                order.insert(order.begin() + at + 1, order[at]);
+            }
+        genes.push_back(parse_newick(interval_newick(order), registry, false, false));
+    }
+    auto observations = build_observations(genes, Intersection::I2);
+    CandidateSpace space(registry.size(), Intersection::I2);
+    for (int c = 0; c < 30; ++c)
+        space.add_tree(parse_newick(interval_newick(c < 20 ? nearby(names, 10) : names), registry,
+                                    false, false), true);
+    std::vector<Id> all(space.splits.size());
+    std::iota(all.begin(), all.end(), 0);
+    std::vector<Score> expected(all.size());
+    for (size_t i = 0; i < all.size(); ++i)
+        expected[i] = split_weight(space.sets, space.splits[i].left, space.splits[i].right,
+                                   observations);
+    Config cfg;
+    cfg.quiet = true;
+    cfg.threads = 4;
+    cfg.intersection = Intersection::I2;
+    cfg.compute = Config::GPU;
+    cfg.gpu_strict = true;
+    size_t runs = 0;
+    for (const char *limit : {"", "0.05"})
+        for (const char *kernel : {"pruned", "thread", "block"})
+            for (int mode : {3, 2, 1}) {
+                cfg.mode = mode;
+                setenv("STELAR_COMPACT_KERNEL", kernel, 1);
+                if (*limit)
+                    setenv("STELAR_COMPACT_LIMIT_MB", limit, 1);
+                std::vector<Score> actual;
+                try {
+                    actual = cuda_weights(space, observations, all, cfg);
+                } catch (...) {
+                    unsetenv("STELAR_COMPACT_KERNEL");
+                    unsetenv("STELAR_COMPACT_LIMIT_MB");
+                    throw;
+                }
+                unsetenv("STELAR_COMPACT_KERNEL");
+                unsetenv("STELAR_COMPACT_LIMIT_MB");
+                for (size_t i = 0; i < all.size(); ++i)
+                    ensure(actual[i] == expected[i],
+                           std::string("range-pruned fixture weight mismatch, kernel ") + kernel +
+                               ", mode " + std::to_string(mode) + (*limit ? ", tiled" : "") +
+                               ", split " + std::to_string(i));
+                ++runs;
+            }
+    std::cout << "I2 compact CUDA weights on interval clusters (" << space.splits.size()
+              << " splits, " << observations.partitions.size()
+              << " partitions), pruned/thread/block kernels, one piece and tiles, " << runs
+              << " runs PASS\n";
+}
 int main(int argc, char **argv) {
     try {
         bool gpu = argc > 1 && std::string(argv[1]) == "--gpu";
@@ -672,6 +965,9 @@ int main(int argc, char **argv) {
         streamed_focus(gpu);
         walk_weights(gpu, false);
         walk_weights(gpu, true);
+        tile_plans();
+        tiled_weights(gpu);
+        pruned_weights(gpu);
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "I2 indexed test failure: " << error.what() << '\n';

@@ -383,35 +383,16 @@ std::vector<Tree> read_trees(const std::string &path, Registry &r, bool reg, boo
 }
 void read_trees_each(const std::string &path, Registry &r, const std::function<bool(Tree &&)> &each,
                      bool reg, bool strip) {
-    std::ifstream f(path);
+    std::ifstream f(path, std::ios::binary);
     if (!f)
         throw std::runtime_error("Cannot open tree file: " + path);
     size_t count = 0;
+    TreeTexts texts(f);
     std::string s;
-    char c;
-    bool quoted = false;
-    int comment = 0;
-    while (f.get(c)) {
-        s += c;
-        if (c == '\'' && !comment) {
-            if (quoted && f.peek() == '\'') {
-                s += char(f.get());
-                continue;
-            }
-            quoted = !quoted;
-        }
-        if (!quoted) {
-            if (c == '[')
-                ++comment;
-            else if (c == ']')
-                --comment;
-            if (c == ';' && !comment) {
-                ++count;
-                if (!each(parse_newick(s, r, reg, strip)))
-                    return;
-                s.clear();
-            }
-        }
+    while (texts.next(s)) {
+        ++count;
+        if (!each(parse_newick(s, r, reg, strip)))
+            return;
     }
     if (s.find_first_not_of(" \r\n\t") != std::string::npos) {
         ++count;
@@ -627,6 +608,81 @@ class WorkerPool {
     }
 };
 } // namespace
+size_t available_memory_bytes() {
+    bool known = false;
+    size_t available = SIZE_MAX;
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string key, unit;
+        unsigned long long kib = 0;
+        while (meminfo >> key >> kib && std::getline(meminfo, unit))
+            if (key == "MemAvailable:") {
+                available = size_t(kib) << 10;
+                known = true;
+                break;
+            }
+    }
+    auto number = [](const std::string &path, unsigned long long &value) {
+        std::ifstream in(path);
+        std::string text;
+        if (!(in >> text) || text.empty() || text.find_first_not_of("0123456789") != text.npos)
+            return false; // missing, or "max" (no limit)
+        value = std::strtoull(text.c_str(), nullptr, 10);
+        return true;
+    };
+    // Page cache charged to a cgroup is reclaimable; leave out its inactive
+    // part as `docker stats` does, or reading a large input would look like use.
+    auto stat_value = [](const std::string &path, const std::string &name) {
+        std::ifstream in(path);
+        std::string key;
+        unsigned long long value = 0;
+        while (in >> key >> value)
+            if (key == name)
+                return value;
+        return 0ULL;
+    };
+    // This process's memory cgroup, from /proc/self/cgroup ("0::path" in v2,
+    // "id:...memory...:path" in v1). A container mounts its own cgroup at the
+    // root of the hierarchy, while a host process sits below it (a systemd
+    // slice), so the root and every existing ancestor of the path are read,
+    // and each level with a limit bounds the room.
+    std::string v2_path, v1_path;
+    {
+        std::ifstream groups("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(groups, line)) {
+            const auto first = line.find(':'), second = line.find(':', first + 1);
+            if (first == line.npos || second == line.npos)
+                continue;
+            const std::string controllers = "," + line.substr(first + 1, second - first - 1) + ",";
+            const std::string path = line.substr(second + 1);
+            if (line.compare(0, first, "0") == 0 && controllers == ",,")
+                v2_path = path;
+            else if (controllers.find(",memory,") != controllers.npos)
+                v1_path = path;
+        }
+    }
+    auto bound = [&](const std::string &root, std::string path, const char *limit_file,
+                     const char *usage_file, const char *cache_key) {
+        std::vector<std::string> dirs{root};
+        while (path.size() > 1) {
+            dirs.push_back(root + path);
+            path.erase(path.rfind('/'));
+        }
+        for (const auto &dir : dirs) {
+            unsigned long long limit = 0, usage = 0;
+            if (!number(dir + "/" + limit_file, limit) || !number(dir + "/" + usage_file, usage))
+                continue;
+            usage -= std::min(usage, stat_value(dir + "/memory.stat", cache_key));
+            available = std::min(available, limit > usage ? size_t(limit - usage) : size_t(0));
+            known = true;
+        }
+    };
+    bound("/sys/fs/cgroup", v2_path, "memory.max", "memory.current", "inactive_file");
+    bound("/sys/fs/cgroup/memory", v1_path, "memory.limit_in_bytes", "memory.usage_in_bytes",
+          "total_inactive_file");
+    return known ? available : 0;
+}
 void parallel_for(size_t n, int threads, const std::function<void(size_t)> &fn) {
     if (!n)
         return;

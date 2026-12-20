@@ -366,14 +366,31 @@ class CudaDensePlacement final : public CudaPlacement {
     std::vector<std::vector<PlacementNodeTotals>> evaluate(const std::vector<Id> &queries) override {
         std::lock_guard<std::mutex> guard(mutex_);
         std::vector<std::vector<PlacementNodeTotals>> result;
-        result.reserve(queries.size());
+        fill(queries, result);
+        return result;
+    }
+    const std::vector<std::vector<PlacementNodeTotals>> &evaluate_reused(
+        const std::vector<Id> &queries) override {
+        std::lock_guard<std::mutex> guard(mutex_);
+        fill(queries, reused_);
+        return reused_;
+    }
+
+  private:
+    // Writes the totals of the queries into `result`. Every call writes the
+    // same output nodes and leaves the other nodes of a row zero, so a row
+    // this scorer filled before is reused without clearing.
+    void fill(const std::vector<Id> &queries, std::vector<std::vector<PlacementNodeTotals>> &result) {
         std::vector<size_t> rows(queries.size());
         for (size_t q = 0; q < queries.size(); ++q) {
             if (queries[q] >= forest_.taxa || row_of_[queries[q]] < 0)
                 throw std::invalid_argument("invalid dense placement species");
             rows[q] = size_t(row_of_[queries[q]]);
-            result.emplace_back(backbone_.outputs, PlacementNodeTotals{{0, 0, 0}});
         }
+        result.resize(queries.size());
+        for (auto &row : result)
+            if (row.size() != backbone_.outputs)
+                row.assign(backbone_.outputs, PlacementNodeTotals{{0, 0, 0}});
         const size_t row_values = size_t(width_) * 3;
         for (size_t begin = 0; begin < queries.size();) {
             const size_t pass = rows[begin] / pass_rows_;
@@ -395,6 +412,5 @@ class CudaDensePlacement final : public CudaPlacement {
                 }
             begin = end;
         }
-        return result;
     }
 };

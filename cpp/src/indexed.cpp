@@ -346,6 +346,24 @@ Id SetPool::intern_range(const std::shared_ptr<const IndexedTree> &tree, uint32_
     const RangeSpan span{lo, hi};
     return intern_indexed(tree, &span, 1, complement, hash);
 }
+Id SetPool::find_range(const IndexedTree &tree, uint32_t lo, uint32_t hi,
+                       const SetFingerprint &hash) const {
+    if (frozen_)
+        throw std::logic_error("Set lookup table was released by freeze");
+    if (!indexed())
+        throw std::invalid_argument("Range lookup needs intersection I2");
+    if (slots.empty())
+        return none;
+    const RangeSpan span{lo, hi};
+    size_t slot = bucket_hash(hash) & (slots.size() - 1);
+    while (slots[slot] != none) {
+        Id id = slots[slot];
+        if (equal_hash(fingerprints[id], hash) && equal_indexed(id, tree, &span, 1, false))
+            return id;
+        slot = (slot + 1) & (slots.size() - 1);
+    }
+    return none;
+}
 Id SetPool::intern_ranges(const std::shared_ptr<const IndexedTree> &tree,
                           const std::vector<RangeSpan> &spans, bool complement,
                           const SetFingerprint &hash) {
@@ -561,6 +579,10 @@ Observations build_indexed_observations(const GeneTrees &trees, int threads) {
         std::shared_ptr<const IndexedTree> index;
         std::vector<PreparedChild> children;
         std::vector<uint32_t> degrees;
+        // Lookups against the pool and partitions as they stood before this
+        // window: the set of each child and the partition of each degree
+        // entry, or none where it was not there yet.
+        std::vector<Id> sets, known;
     };
     auto prepare = [](const Tree &tree) {
         PreparedFamily result;
@@ -586,42 +608,100 @@ Observations build_indexed_observations(const GeneTrees &trees, int threads) {
         }
         return result;
     };
+    auto partition_key = [](const std::vector<Id> &sets) {
+        uint64_t key = mix_indexed(sets.size());
+        for (Id set : sets)
+            key = mix_indexed(key ^ set);
+        return key;
+    };
+    auto find_partition = [&](const std::vector<Id> &sets, uint64_t key) {
+        auto found = partitions.find(key);
+        if (found != partitions.end())
+            for (Id candidate : found->second) {
+                const auto &partition = observed.partitions[candidate];
+                if (partition.children == sets.size() &&
+                    std::equal(sets.begin(), sets.end(),
+                               observed.child_sets.begin() + partition.offset))
+                    return candidate;
+            }
+        return none;
+    };
+    // Every set and partition is interned once, so a lookup in the pool as
+    // it stood before the window gives the identifier that serial interning
+    // would return. The lookups (with their member comparisons) run per gene;
+    // only the sets and partitions not there yet are interned serially, in
+    // the original family/postorder/child order, so every identifier and the
+    // old equal-score tie order are kept.
+    auto resolve = [&](PreparedFamily &family) {
+        family.sets.resize(family.children.size());
+        for (size_t child = 0; child < family.children.size(); ++child) {
+            const auto &source = family.children[child];
+            family.sets[child] = observed.sets.find_range(*family.index, source.lo, source.hi, source.hash);
+        }
+        family.known.assign(family.degrees.size(), none);
+        std::vector<Id> sets;
+        size_t offset = 0;
+        for (size_t at = 0; at < family.degrees.size(); offset += family.degrees[at++]) {
+            sets.assign(family.sets.begin() + offset, family.sets.begin() + offset + family.degrees[at]);
+            if (std::find(sets.begin(), sets.end(), none) != sets.end())
+                continue;
+            std::sort(sets.begin(), sets.end());
+            family.known[at] = find_partition(sets, partition_key(sets));
+        }
+    };
     // Occurrence sorting and duplicate-aware small-to-large merging are
-    // independent per gene. Only canonical insertion remains serial, preserving
-    // every set/source/partition ID and the old equal-score tie order.
-    const size_t window = size_t(std::max(1, std::min(threads, 64)));
-    for (size_t begin = 0; begin < trees.size(); begin += window) {
-        const size_t count = std::min(window, trees.size() - begin);
+    // independent per gene, and so are the lookups. A window holds four
+    // families per worker (at most 64), started largest first, so that few
+    // workers wait for the window's last family; a larger window would leave
+    // more of its sets to the serial interning below. Beyond one family per
+    // worker (the smallest window), the families' prepared data, about 64
+    // bytes per node, stays within a sixteenth of the free memory.
+    const size_t workers = size_t(std::clamp(threads, 1, 64)),
+                 widest = std::min<size_t>(4 * workers, 64),
+                 window_bytes = std::max(size_t(256) << 20, available_memory_bytes() / 16);
+    std::vector<size_t> largest_first;
+    for (size_t begin = 0, count = 0; begin < trees.size(); begin += count) {
+        size_t bytes = 0;
+        for (count = 0; begin + count < trees.size() && count < widest; ++count) {
+            bytes += 64 * trees.node_count(begin + count);
+            if (count >= workers && bytes > window_bytes)
+                break;
+        }
         std::vector<PreparedFamily> prepared(count);
-        parallel_for(count, threads, [&](size_t i) {
+        largest_first.resize(count);
+        std::iota(largest_first.begin(), largest_first.end(), size_t(0));
+        std::stable_sort(largest_first.begin(), largest_first.end(), [&](size_t a, size_t b) {
+            return trees.node_count(begin + a) > trees.node_count(begin + b);
+        });
+        parallel_for(count, threads, [&](size_t k) {
+            const size_t i = largest_first[k];
             Tree scratch;
             prepared[i] = prepare(trees.get(begin + i, scratch));
+            resolve(prepared[i]);
         });
         for (auto &family : prepared) {
             size_t offset = 0;
-            for (uint32_t degree : family.degrees) {
+            for (size_t at = 0; at < family.degrees.size(); ++at) {
+                const uint32_t degree = family.degrees[at];
+                if (family.known[at] != none) {
+                    auto &frequency = observed.partitions[family.known[at]].frequency;
+                    if (frequency == UINT32_MAX)
+                        throw std::overflow_error("Partition frequency exceeds uint32");
+                    ++frequency;
+                    offset += degree;
+                    continue;
+                }
                 std::vector<Id> sets;
                 sets.reserve(degree);
-                for (uint32_t child = 0; child < degree; ++child) {
-                    const auto &source = family.children[offset++];
-                    sets.push_back(observed.sets.intern_range(
-                        family.index, source.lo, source.hi, false, source.hash));
+                for (uint32_t child = 0; child < degree; ++child, ++offset) {
+                    const auto &source = family.children[offset];
+                    sets.push_back(family.sets[offset] != none ? family.sets[offset]
+                                   : observed.sets.intern_range(family.index, source.lo, source.hi,
+                                                                false, source.hash));
                 }
                 std::sort(sets.begin(), sets.end());
-                uint64_t key = mix_indexed(sets.size());
-                for (Id set : sets)
-                    key = mix_indexed(key ^ set);
-                auto &bucket = partitions[key];
-                Id known = none;
-                for (Id candidate : bucket) {
-                    const auto &partition = observed.partitions[candidate];
-                    if (partition.children == sets.size() &&
-                        std::equal(sets.begin(), sets.end(),
-                                   observed.child_sets.begin() + partition.offset)) {
-                        known = candidate;
-                        break;
-                    }
-                }
+                const uint64_t key = partition_key(sets);
+                const Id known = find_partition(sets, key);
                 if (known != none) {
                     auto &frequency = observed.partitions[known].frequency;
                     if (frequency == UINT32_MAX)
@@ -630,7 +710,7 @@ Observations build_indexed_observations(const GeneTrees &trees, int threads) {
                 } else {
                     if (observed.partitions.size() >= none)
                         throw std::length_error("Too many rooted partitions");
-                    bucket.push_back(static_cast<Id>(observed.partitions.size()));
+                    partitions[key].push_back(static_cast<Id>(observed.partitions.size()));
                     observed.partitions.push_back(
                         {observed.child_sets.size(), uint32_t(sets.size()), 1});
                     observed.child_sets.insert(observed.child_sets.end(), sets.begin(), sets.end());

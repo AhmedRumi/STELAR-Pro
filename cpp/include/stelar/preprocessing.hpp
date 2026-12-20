@@ -194,6 +194,54 @@ inline bool next_family(std::istream &in, std::string &text) {
     return text.find_first_not_of(" \r\n\t") != std::string::npos;
 }
 
+// next_family over large blocks: the same texts and errors, with ordinary
+// characters copied in runs rather than one istream::get each.
+class FamilyTexts {
+    CharBlocks blocks_;
+
+  public:
+    explicit FamilyTexts(std::istream &in, size_t bytes = size_t(1) << 22) : blocks_(in, bytes) {}
+    bool next(std::string &text) {
+        text.clear();
+        bool quoted = false;
+        int comments = 0, depth = 0;
+        while (blocks_.fill()) {
+            const char *begin = blocks_.data() + blocks_.at(), *end = blocks_.data() + blocks_.size();
+            const char *p = begin;
+            while (p < end && *p != '\'' && *p != '[' && *p != ']' && *p != '(' && *p != ')' &&
+                   *p != ';')
+                ++p;
+            text.append(begin, p);
+            blocks_.skip(size_t(p - begin));
+            if (p == end)
+                continue;
+            const char c = *p;
+            blocks_.skip(1);
+            text += c;
+            if (quoted) {
+                if (c == '\'') {
+                    if (blocks_.peek() == '\'') {
+                        text += '\'';
+                        blocks_.skip(1);
+                    } else
+                        quoted = false;
+                }
+            } else if (comments) {
+                if (c == '[') ++comments;
+                if (c == ']') --comments;
+            } else if (c == '\'') quoted = true;
+            else if (c == '[') comments = 1;
+            else if (c == '(') ++depth;
+            else if (c == ')') {
+                if (--depth < 0) throw std::invalid_argument("Unbalanced ')' in Newick input");
+            } else if (c == ';' && !depth) return true;
+        }
+        if (quoted || comments || depth)
+            throw std::invalid_argument("Unbalanced Newick input");
+        return text.find_first_not_of(" \r\n\t") != std::string::npos;
+    }
+};
+
 struct RootTagFamily {
     struct Node {
         Id left = none, right = none, label = none;
@@ -499,6 +547,17 @@ inline constexpr size_t family_work_admission_bytes = 256ULL << 20;
 // With distinct-species counts a family's work memory is linear in its size
 // (about 0.5 KB per leaf), so a batch admits many large families at once.
 inline constexpr size_t counted_family_work_admission_bytes = 2ULL << 30;
+// That fixed budget held a 1M-species run to five families at a time on 30
+// workers. The counted budget grows to a quarter of the memory available when
+// preprocessing starts (nothing else is resident yet; the batch never holds
+// more than 32 families), at most 64 GiB, since a container may report a limit
+// well above what it was rented with. Admission only paces the workers: the
+// families are tagged with the same draws in input order, so the output does
+// not change.
+inline size_t counted_family_work_admission() {
+    return std::clamp(available_memory_bytes() / 4, counted_family_work_admission_bytes,
+                      size_t(64) << 30);
+}
 
 inline void run(const std::string &input, const std::string &output, const Config &cfg) {
     auto start = std::chrono::steady_clock::now();
@@ -513,9 +572,10 @@ inline void run(const std::string &input, const std::string &output, const Confi
         throw std::runtime_error("Cannot initialize root/tag RNG");
     auto random = [&]() { int32_t value; random_r(&state, &value); return value; };
     const bool bitsets = RootTagFamily::scorer() != RootTagFamily::Scorer::COUNTS;
-    const size_t quota = bitsets ? family_work_admission_bytes : counted_family_work_admission_bytes;
+    const size_t quota = bitsets ? family_work_admission_bytes : counted_family_work_admission();
     const int workers = worker_limit(cfg.threads);
     std::string pending;
+    FamilyTexts texts_in(in);
     size_t families = 0, peak_estimate = 0, peak_parallel_families = 0;
     bool ended = false;
     while (!ended || !pending.empty()) {
@@ -524,7 +584,7 @@ inline void run(const std::string &input, const std::string &output, const Confi
         // Keep the previous maximum batch size even when the worker ceiling
         // rises. More workers must not multiply buffered family topologies.
         while (batch.size() < std::min<size_t>(32, size_t(workers) * 4)) {
-            if (pending.empty() && !next_family(in, pending)) {
+            if (pending.empty() && !texts_in.next(pending)) {
                 pending.clear(); ended = true; break;
             }
             size_t leaves = 1 + std::count(pending.begin(), pending.end(), ',');

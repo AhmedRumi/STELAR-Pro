@@ -3,6 +3,7 @@
 // immutable indexed leaf orderings and subtree range tuples. Both count each
 // species once, regardless of the number of gene copies.
 #include "stelar/core.hpp"
+#include "stelar/compact_tiles.hpp"
 #include "stelar/sparse_placement.hpp"
 #include "stelar/dense_placement.hpp"
 #include <algorithm>
@@ -15,7 +16,6 @@
 #include <numeric>
 #include <queue>
 #include <sstream>
-#include <unordered_set>
 
 namespace stelar {
 namespace {
@@ -115,13 +115,47 @@ size_t budget(const Config &cfg, int cap_mb = 0) {
 }
 // One compact or flat weight layout may take half the budget.
 // STELAR_COMPACT_LIMIT_MB lowers that share (tests use it to force the tiled
-// path on small inputs).
+// path on small inputs; fractions such as 0.05 reach kilobyte fixtures).
 size_t compact_limit(const Config &cfg) {
     size_t limit = budget(cfg) / 2;
-    if (const char *mb = std::getenv("STELAR_COMPACT_LIMIT_MB"))
-        limit = std::min(limit, multiply_size(size_t(std::strtoull(mb, nullptr, 10)),
-                                              size_t(1) << 20));
+    if (const char *mb = std::getenv("STELAR_COMPACT_LIMIT_MB")) {
+        const double bytes = std::strtod(mb, nullptr) * double(size_t(1) << 20);
+        if (bytes >= 0 && bytes < double(limit))
+            limit = static_cast<size_t>(bytes);
+    }
     return limit;
+}
+// The compact and flat weight kernels run one block per split below 8192
+// splits and one thread per split above; S3's compact weights use the
+// range-pruned kernel (compact_pruned_kernel). STELAR_COMPACT_KERNEL=
+// block|thread|pruned forces one of them (benchmarks); all give the same
+// weights.
+// kernel_override: the weight bench's choice for one scoring pass, if any.
+thread_local const char *kernel_override = nullptr;
+std::string requested_kernel() {
+    if (kernel_override)
+        return kernel_override;
+    const char *kernel = std::getenv("STELAR_COMPACT_KERNEL");
+    return kernel ? kernel : "";
+}
+bool compact_by_block(size_t count) {
+    const std::string kernel = requested_kernel();
+    if (kernel == "block")
+        return true;
+    if (kernel == "thread")
+        return false;
+    return count < 8192;
+}
+enum class CompactKernel { thread, block, pruned };
+CompactKernel compact_kernel(size_t count, const Config &cfg) {
+    const std::string kernel = requested_kernel();
+    if (kernel == "pruned" || (kernel != "block" && kernel != "thread" && cfg.mode == 3))
+        return CompactKernel::pruned;
+    return compact_by_block(count) ? CompactKernel::block : CompactKernel::thread;
+}
+const char *kernel_name(CompactKernel kernel) {
+    return kernel == CompactKernel::pruned ? "pruned" :
+           kernel == CompactKernel::block  ? "block"  : "thread";
 }
 size_t placement_budget(const Config &cfg) {
     // S3's placements take the share of free VRAM that the other CUDA stages
@@ -828,12 +862,148 @@ bool compact_i2_eligible(const CandidateSpace &space, const Observations &obs,
             return false;
     return true;
 }
+// Range pruning (S3's compact weights). A (split, partition) pair adds
+// f(|A∩X|, |B∩Y|) + f(|A∩Y|, |B∩X|), which is zero unless A meets X and B
+// meets Y, or A meets Y and B meets X. In a species order where clusters are
+// close to intervals, the interval [lowest rank, highest rank] of each side
+// proves most sides disjoint: at 10K species in the leaf order of a guide
+// tree, 2.2% of the S3 final pairs have overlapping intervals and 0.11% pass
+// the test on each side (in a random order, 99% and 77%). The partitions are
+// sorted by the width class of their interval and then by its low end, so that
+// a split visits only the partitions whose intervals can meet its own. A
+// skipped pair adds exactly zero and the sums are exact integers in any order,
+// so the weights are those of the full kernels whatever the order.
+struct SideRanges {
+    uint32_t alo, ahi, blo, bhi; // lo > hi for an empty side
+};
+// The sorted partitions [begin, end) whose intervals are at most `width` long
+// (a power-of-two class; width is its longest interval).
+struct PruneClass {
+    uint32_t begin, end, width;
+};
+// The leaf order of the candidate tree with the most species (S3's final
+// candidates: the last guide tree), then the species it lacks.
+std::vector<uint32_t> prune_ranks(const CandidateSpace &space) {
+    const IndexedTree *order = nullptr;
+    for (const auto &tree : space.sets.indexed_trees)
+        if (tree && (!order || tree->taxa.size() >= order->taxa.size()))
+            order = tree.get();
+    std::vector<uint32_t> rank(space.taxa, UINT32_MAX);
+    uint32_t next = 0;
+    if (order)
+        for (Id taxon : order->leaves)
+            if (taxon < space.taxa && rank[taxon] == UINT32_MAX)
+                rank[taxon] = next++;
+    for (auto &r : rank)
+        if (r == UINT32_MAX)
+            r = next++;
+    return rank;
+}
+SideRanges bip_ranges(const PackedCompact &p, const CompactBip &b,
+                      const std::vector<uint32_t> &rank) {
+    auto side = [&](Id tree, Id lo, Id hi, uint32_t &low, uint32_t &high) {
+        low = UINT32_MAX;
+        high = 0;
+        const Id *leaves = p.leaves.data() + p.trees[tree].leaves;
+        for (Id at = lo; at < hi; ++at) {
+            const uint32_t r = rank[leaves[at]];
+            low = std::min(low, r);
+            high = std::max(high, r);
+        }
+    };
+    SideRanges r;
+    side(b.left_tree, b.left_lo, b.left_hi, r.alo, r.ahi);
+    side(b.right_tree, b.right_lo, b.right_hi, r.blo, r.bhi);
+    return r;
+}
+// Chunks of items per pool job: the ranges of one item are cheap.
+template <class Fn> void parallel_chunks(size_t n, int threads, Fn fn) {
+    const size_t chunk = 4096;
+    parallel_for((n + chunk - 1) / chunk, threads, [&](size_t c) {
+        for (size_t i = c * chunk, end = std::min(n, i + chunk); i < end; ++i)
+            fn(i);
+    });
+}
+std::vector<SideRanges> candidate_ranges(const PackedCompact &p, const std::vector<uint32_t> &rank,
+                                         int threads) {
+    std::vector<SideRanges> ranges(p.candidates.size());
+    parallel_chunks(ranges.size(), threads,
+                    [&](size_t i) { ranges[i] = bip_ranges(p, p.candidates[i], rank); });
+    return ranges;
+}
+// Sorts p.parts by (width class, low end), stably, and returns their ranges
+// in the new order with the non-empty classes. A partition with no species
+// (none in practice) meets nothing and is left out of every class.
+std::vector<PruneClass> sort_parts(PackedCompact &p, const std::vector<uint32_t> &rank,
+                                   int threads, std::vector<SideRanges> &sorted) {
+    const size_t n = p.parts.size();
+    if (n >= UINT32_MAX)
+        throw CudaMemoryError("range-pruned compact I2 batch exceeds 32-bit partition indices");
+    std::vector<SideRanges> ranges(n);
+    parallel_chunks(n, threads, [&](size_t i) { ranges[i] = bip_ranges(p, p.parts[i].bip, rank); });
+    constexpr uint32_t empty = 33;
+    auto low = [&](size_t i) { return std::min(ranges[i].alo, ranges[i].blo); };
+    auto width_class = [&](size_t i) -> uint32_t {
+        const uint32_t lo = low(i), hi = std::max(ranges[i].ahi, ranges[i].bhi);
+        if (lo > hi)
+            return empty;
+        const uint32_t width = hi - lo + 1;
+        return width == 1 ? 0 : 32 - uint32_t(__builtin_clz(width - 1));
+    };
+    // Stable counting passes: low end first, then class.
+    const size_t lows = rank.size() + 1;
+    std::vector<uint32_t> order(n), scratch(n);
+    {
+        std::vector<size_t> offset(lows + 1, 0);
+        auto key = [&](size_t i) { return std::min<size_t>(low(i), lows - 1); };
+        for (size_t i = 0; i < n; ++i)
+            ++offset[key(i) + 1];
+        std::partial_sum(offset.begin(), offset.end(), offset.begin());
+        for (size_t i = 0; i < n; ++i)
+            scratch[offset[key(i)]++] = uint32_t(i);
+    }
+    {
+        std::vector<size_t> offset(empty + 2, 0);
+        for (size_t i = 0; i < n; ++i)
+            ++offset[width_class(i) + 1];
+        std::partial_sum(offset.begin(), offset.end(), offset.begin());
+        for (uint32_t i : scratch)
+            order[offset[width_class(i)]++] = i;
+    }
+    std::vector<CompactPart> parts(n);
+    sorted.resize(n);
+    parallel_chunks(n, threads, [&](size_t k) {
+        parts[k] = p.parts[order[k]];
+        sorted[k] = ranges[order[k]];
+    });
+    p.parts.swap(parts);
+    std::vector<PruneClass> classes;
+    for (size_t k = 0; k < n;) {
+        const uint32_t c = width_class(order[k]);
+        size_t end = k;
+        uint32_t width = 0;
+        for (; end < n && width_class(order[end]) == c; ++end) {
+            const SideRanges &r = sorted[end];
+            width = std::max(width, std::max(r.ahi, r.bhi) - std::min(r.alo, r.blo) + 1);
+        }
+        if (c != empty)
+            classes.push_back({uint32_t(k), uint32_t(end), width});
+        k = end;
+    }
+    return classes;
+}
+size_t prune_bytes(const PackedCompact &p) {
+    return (p.candidates.size() + p.parts.size()) * sizeof(SideRanges) + 34 * sizeof(PruneClass);
+}
 struct DeviceCompact {
     DeviceArray<CompactTree> trees;
     DeviceArray<Id> leaves, previous, positions;
     DeviceArray<Id> inverse;
     DeviceArray<CompactBip> candidates;
     DeviceArray<CompactPart> parts;
+    DeviceArray<SideRanges> candidate_ranges, part_ranges;
+    DeviceArray<PruneClass> classes;
+    unsigned class_count = 0;
     size_t packed_taxa = 0;
     void upload(const PackedCompact &p) {
         packed_taxa = p.taxa;
@@ -844,6 +1014,13 @@ struct DeviceCompact {
         inverse.upload(p.inverse);
         candidates.upload(p.candidates);
         parts.upload(p.parts);
+    }
+    void upload_ranges(const std::vector<SideRanges> &candidate, const std::vector<SideRanges> &part,
+                       const std::vector<PruneClass> &prune) {
+        candidate_ranges.upload(candidate);
+        part_ranges.upload(part);
+        classes.upload(prune);
+        class_count = unsigned(prune.size());
     }
     CompactView view() const {
         return {trees.data(), leaves.data(), previous.data(), positions.data(), inverse.data(),
@@ -1149,15 +1326,87 @@ __global__ void flat_weight_block_kernel(FlatView view, const FlatBip *__restric
     if (!threadIdx.x)
         output[candidate_id] = sums[0];
 }
+// One warp per split visits, in each width class, the partitions whose low
+// end lies in [low - width + 1, high] (only these can meet the split's
+// interval [low, high]) and scores those that meet it on both pairs of sides.
+constexpr unsigned prune_warps = block_size / 32;
+__device__ __forceinline__ bool ranges_meet(uint32_t lo1, uint32_t hi1, uint32_t lo2,
+                                            uint32_t hi2) {
+    return lo1 <= hi2 && lo2 <= hi1;
+}
+__device__ __forceinline__ uint32_t range_low(const SideRanges &r) {
+    return min(r.alo, r.blo);
+}
+__device__ __forceinline__ U64 warp_down(U64 x, unsigned by) {
+    return __shfl_down_sync(0xffffffffu, x, by);
+}
+__device__ __forceinline__ U128 warp_down(U128 x, unsigned by) {
+    return {__shfl_down_sync(0xffffffffu, x.lo, by), __shfl_down_sync(0xffffffffu, x.hi, by)};
+}
 template <bool Wide, bool Walk>
-void launch_compact(const DeviceCompact &device, bool by_block, unsigned blocks, size_t count,
+__global__ void compact_pruned_kernel(CompactView view, const CompactBip *candidates,
+    const SideRanges *candidate_ranges, size_t candidate_count, const CompactPart *parts,
+    const SideRanges *part_ranges, const PruneClass *classes, unsigned class_count,
+    typename Arithmetic<Wide>::Acc *output) {
+    using Op = Arithmetic<Wide>;
+    const size_t candidate_id = size_t(blockIdx.x) * prune_warps + threadIdx.x / 32;
+    const unsigned lane = threadIdx.x % 32;
+    if (candidate_id >= candidate_count)
+        return; // the whole warp
+    const CompactBip c = candidates[candidate_id];
+    const SideRanges cr = candidate_ranges[candidate_id];
+    const uint32_t low = min(cr.alo, cr.blo), high = max(cr.ahi, cr.bhi);
+    auto sum = Op::zero();
+    if (low <= high)
+        for (unsigned k = 0; k < class_count; ++k) {
+            const PruneClass pc = classes[k];
+            const uint32_t from = low >= pc.width - 1 ? low - (pc.width - 1) : 0;
+            uint32_t first = pc.begin, last = pc.end;
+            while (first < last) {
+                const uint32_t middle = first + (last - first) / 2;
+                if (range_low(part_ranges[middle]) < from)
+                    first = middle + 1;
+                else
+                    last = middle;
+            }
+            uint32_t end = pc.end;
+            for (uint32_t lo = first; lo < end;) {
+                const uint32_t middle = lo + (end - lo) / 2;
+                if (range_low(part_ranges[middle]) <= high)
+                    lo = middle + 1;
+                else
+                    end = middle;
+            }
+            for (uint32_t i = first + lane; i < end; i += 32) {
+                const SideRanges pr = part_ranges[i];
+                if ((ranges_meet(cr.alo, cr.ahi, pr.alo, pr.ahi) &&
+                     ranges_meet(cr.blo, cr.bhi, pr.blo, pr.bhi)) ||
+                    (ranges_meet(cr.alo, cr.ahi, pr.blo, pr.bhi) &&
+                     ranges_meet(cr.blo, cr.bhi, pr.alo, pr.ahi)))
+                    sum = Op::add(sum, compact_part_value<Wide, Walk>(view, c, parts[i]));
+            }
+        }
+    for (unsigned by = 16; by; by >>= 1)
+        sum = Op::add(sum, warp_down(sum, by));
+    if (!lane)
+        output[candidate_id] = sum;
+}
+template <bool Wide, bool Walk>
+void launch_compact(const DeviceCompact &device, CompactKernel kernel, size_t count,
                     size_t part_count, typename Arithmetic<Wide>::Acc *scores) {
-    if (by_block)
-        compact_weight_block_kernel<Wide, Walk><<<blocks, block_size>>>(
+    if (kernel == CompactKernel::pruned)
+        compact_pruned_kernel<Wide, Walk><<<unsigned((count + prune_warps - 1) / prune_warps),
+                                            block_size>>>(
+            device.view(), device.candidates.data(), device.candidate_ranges.data(), count,
+            device.parts.data(), device.part_ranges.data(), device.classes.data(),
+            device.class_count, scores);
+    else if (kernel == CompactKernel::block)
+        compact_weight_block_kernel<Wide, Walk><<<unsigned(count), block_size>>>(
             device.view(), device.candidates.data(), count, device.parts.data(), part_count,
             scores);
     else
-        compact_weight_kernel<Wide, Walk><<<blocks, block_size>>>(
+        compact_weight_kernel<Wide, Walk><<<unsigned((count + block_size - 1) / block_size),
+                                            block_size>>>(
             device.view(), device.candidates.data(), count, device.parts.data(), part_count,
             scores);
 }
@@ -1287,7 +1536,7 @@ bool flat_single_copy_weights(PackedCompact &packed, bool wide, const Config &cf
     const size_t count = candidates.size();
     DeviceArray<U64> scores(count);
     const FlatView view{device_order.data(), device_inverse.data(), taxa};
-    const bool by_block = count < 8192;
+    const bool by_block = compact_by_block(count);
     log(cfg, std::string("CUDA flat single-copy I2: ") + std::to_string(trees) +
                  " packed trees, " + std::to_string(parts.size()) + " partitions, " +
                  (by_block ? "one block per split" : "one thread per split"));
@@ -1375,26 +1624,42 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
         }
         return result;
     }
-    if (packed.bytes() > limit)
+    CompactKernel kernel = compact_kernel(ids.size(), cfg);
+    // The range-pruned kernel strides 32-bit partition indexes by a warp, so it
+    // keeps a warp of headroom below 2^32 (far beyond any device's layout).
+    if (kernel == CompactKernel::pruned && packed.parts.size() > UINT32_MAX - 32)
+        kernel = compact_by_block(ids.size()) ? CompactKernel::block : CompactKernel::thread;
+    const bool pruned = kernel == CompactKernel::pruned;
+    if (packed.bytes() + (pruned ? prune_bytes(packed) : 0) > limit)
         throw too_large("upload", ids.size(), ids.size());
     if (std::getenv("STELAR_LOG_PACK"))
         log(cfg, "CUDA compact I2 layout: " + layout());
     DeviceCompact device;
+    std::string ranges;
+    if (pruned) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto rank = prune_ranks(space);
+        std::vector<SideRanges> part_ranges;
+        const auto classes = sort_parts(packed, rank, cfg.threads, part_ranges);
+        device.upload_ranges(candidate_ranges(packed, rank, cfg.threads), part_ranges, classes);
+        ranges = " (" + std::to_string(classes.size()) + " width classes, ranges in " +
+                 std::to_string(std::chrono::duration<double>(
+                                    std::chrono::steady_clock::now() - started).count()) + " s)";
+    }
     device.upload(packed);
-    const bool by_block = ids.size() < 8192;
-    const unsigned blocks = static_cast<unsigned>(by_block ? ids.size() :
-        (ids.size() + block_size - 1) / block_size);
     log(cfg, std::string("CUDA compact I2: inline singleton positions, binary-searched duplicate rows, ") +
-        (by_block ? "one block per split" : "one thread per split") +
+        (pruned ? "one warp per split over range-pruned partitions" + ranges :
+         kernel == CompactKernel::block ? std::string("one block per split")
+                                        : std::string("one thread per split")) +
         (wide ? ", 128-bit sums" : ", 64-bit sums"));
     if (wide) {
         DeviceArray<U128> scores(ids.size());
         if (s2_s3)
-            launch_compact<true, true>(device, by_block, blocks, ids.size(), packed.parts.size(),
+            launch_compact<true, true>(device, kernel, ids.size(), packed.parts.size(),
                                        scores.data());
         else
-            launch_compact<true, false>(device, by_block, blocks, ids.size(),
-                                        packed.parts.size(), scores.data());
+            launch_compact<true, false>(device, kernel, ids.size(), packed.parts.size(),
+                                        scores.data());
         check(cudaGetLastError(), "launch compact I2 exact 128-bit weights");
         std::vector<U128> host(ids.size());
         scores.download(host.data(), host.size());
@@ -1403,11 +1668,11 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
     } else {
         DeviceArray<U64> scores(ids.size());
         if (s2_s3)
-            launch_compact<false, true>(device, by_block, blocks, ids.size(),
-                                        packed.parts.size(), scores.data());
+            launch_compact<false, true>(device, kernel, ids.size(), packed.parts.size(),
+                                        scores.data());
         else
-            launch_compact<false, false>(device, by_block, blocks, ids.size(),
-                                         packed.parts.size(), scores.data());
+            launch_compact<false, false>(device, kernel, ids.size(), packed.parts.size(),
+                                         scores.data());
         check(cudaGetLastError(), "launch compact I2 exact 64-bit weights");
         std::vector<U64> host(ids.size());
         scores.download(host.data(), host.size());
@@ -1427,17 +1692,20 @@ std::vector<Score> compact_i2_cuda_weights(const CandidateSpace &space,
 // 65 GB at 100K species) although each candidate needs only the trees of its
 // own two sides. When the layout does not fit, the candidates are scored in
 // batches that pack only the trees they use, and when the gene trees alone do
-// not fit, their partitions are batched as well. A weight is an integer sum of
-// the same exact pair values over all partitions, so the batches add up to the
+// not fit, their partitions are batched as well (S3 above about 430K species
+// on a 24 GB GPU: about 1,000 family trees with one n-wide row each, but few
+// candidate trees). The partitions are grouped by the blocks of trees their
+// children use first (compact_tiles.hpp). A weight is an integer sum of the
+// same exact pair values over all partitions, so the batches add up to the
 // one-piece weights exactly.
 std::vector<Score> tiled_compact_i2_weights(const CandidateSpace &space,
     const Observations &obs, const std::vector<Id> &ids, const Config &cfg) {
     const auto started = std::chrono::steady_clock::now();
     const bool s2_s3 = cfg.mode == 2 || cfg.mode == 3;
     const size_t taxa = space.taxa, limit = compact_limit(cfg);
-    auto tree_of = [](const SetPool &pool, Id set) {
-        return pool.indexed_trees[pool.range_records[set].tree].get();
-    };
+    const bool pruned = compact_kernel(ids.size(), cfg) == CompactKernel::pruned;
+    const size_t range_bytes = pruned ? sizeof(SideRanges) : 0;
+    const std::vector<uint32_t> rank = pruned ? prune_ranks(space) : std::vector<uint32_t>();
     // The partitions the one-piece path keeps, and its 64-bit decision.
     std::vector<uint32_t> kept;
     kept.reserve(obs.partitions.size());
@@ -1459,91 +1727,58 @@ std::vector<Score> tiled_compact_i2_weights(const CandidateSpace &space,
     const bool wide = cfg.score_type == "int128" || cfg.score_type == "i128" ||
                       cfg.score_type == "exact" ||
                       (s2_s3 ? !fits_64 : maximum_two_score(obs, space.taxa) > Score(LLONG_MAX));
+    auto part_trees = [&](Id i) {
+        const auto offset = obs.partitions[i].offset;
+        return compact_tiles::Trees{obs.sets.range_records[obs.child_sets[offset]].tree,
+                                    obs.sets.range_records[obs.child_sets[offset + 1]].tree};
+    };
+    auto candidate_trees = [&](Id i) {
+        const auto &s = space.splits[ids[i]];
+        return compact_tiles::Trees{space.sets.range_records[s.left].tree,
+                                    space.sets.range_records[s.right].tree};
+    };
     // Candidates ordered by their trees, so that a batch shares its trees.
-    std::vector<uint32_t> order(ids.size());
+    std::vector<Id> order(ids.size());
     {
         std::vector<uint64_t> key(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) {
-            const auto &s = space.splits[ids[i]];
-            const uint64_t a = space.sets.range_records[s.left].tree;
-            const uint64_t b = space.sets.range_records[s.right].tree;
-            key[i] = std::min(a, b) << 32 | std::max(a, b);
+            const auto [a, b] = candidate_trees(i);
+            key[i] = uint64_t(std::min(a, b)) << 32 | std::max(a, b);
         }
         std::iota(order.begin(), order.end(), 0u);
         std::stable_sort(order.begin(), order.end(),
-                         [&](uint32_t x, uint32_t y) { return key[x] < key[y]; });
+                         [&](Id x, Id y) { return key[x] < key[y]; });
     }
-    auto part_trees = [&](size_t k, const IndexedTree *(&t)[2]) {
-        const auto &p = obs.partitions[kept[k]];
-        t[0] = tree_of(obs.sets, obs.child_sets[p.offset]);
-        t[1] = tree_of(obs.sets, obs.child_sets[p.offset + 1]);
-    };
-    auto candidate_trees = [&](size_t k, const IndexedTree *(&t)[2]) {
-        const auto &s = space.splits[ids[order[k]]];
-        t[0] = tree_of(space.sets, s.left);
-        t[1] = tree_of(space.sets, s.right);
-    };
-    // Greedy batches in the given order within `share` bytes; returns the batch
-    // ends, and the largest batch's bytes through `most`.
-    auto plan = [&](size_t count, auto trees_of, size_t item_bytes, size_t share, size_t &most,
-                    const char *what) {
-        std::vector<size_t> ends;
-        std::unordered_set<const IndexedTree *> seen;
-        size_t bytes = 0;
-        most = 0;
-        for (size_t k = 0; k < count; ++k) {
-            const IndexedTree *t[2];
-            trees_of(k, t);
-            auto extra = [&] {
-                size_t e = item_bytes;
-                if (!seen.count(t[0]))
-                    e += PackedCompact::tree_bytes(*t[0], taxa);
-                if (t[1] != t[0] && !seen.count(t[1]))
-                    e += PackedCompact::tree_bytes(*t[1], taxa);
-                return e;
-            };
-            size_t e = extra();
-            if (bytes && bytes + e > share) {
-                ends.push_back(k);
-                most = std::max(most, bytes);
-                bytes = 0;
-                seen.clear();
-                e = extra();
-            }
-            if (e > share)
-                throw CudaMemoryError(std::string("one ") + what +
-                                      " exceeds its share of the compact I2 tile budget");
-            bytes += e;
-            seen.insert(t[0]);
-            seen.insert(t[1]);
-        }
-        ends.push_back(count);
-        most = std::max(most, bytes);
-        return ends;
-    };
-    size_t obs_total = 0, cand_total = 0, obs_most = 0, cand_most = 0;
-    plan(kept.size(), part_trees, sizeof(CompactPart), SIZE_MAX, obs_total, "partition");
-    plan(order.size(), candidate_trees, sizeof(CompactBip), SIZE_MAX, cand_total, "candidate");
+    const compact_tiles::Side observations(
+        obs.sets.indexed_trees.size(), kept, sizeof(CompactPart) + range_bytes, part_trees,
+        [&](Id t) { return PackedCompact::tree_bytes(*obs.sets.indexed_trees[t], taxa); });
+    const compact_tiles::Side candidates(
+        space.sets.indexed_trees.size(), order, sizeof(CompactBip) + range_bytes, candidate_trees,
+        [&](Id t) { return PackedCompact::tree_bytes(*space.sets.indexed_trees[t], taxa); });
+    const size_t obs_total = observations.total, cand_total = candidates.total;
     // The gene-tree side stays in one piece whenever it leaves a quarter of the
     // budget to the candidates; otherwise the two sides share the budget.
+    // The range-pruned kernel also uploads its class table.
+    const size_t table = pruned ? prune_bytes(PackedCompact(taxa)) : 0;
+    const size_t plan = limit - std::min(limit, table);
     size_t obs_share, cand_share;
-    if (obs_total + std::min(cand_total, limit / 4) <= limit) {
+    if (obs_total + std::min(cand_total, plan / 4) <= plan) {
         obs_share = obs_total;
-        cand_share = limit - obs_total;
+        cand_share = plan - obs_total;
     } else {
-        cand_share = std::min(cand_total, limit / 2);
-        obs_share = limit - cand_share;
+        cand_share = std::min(cand_total, plan / 2);
+        obs_share = plan - cand_share;
     }
-    const auto obs_ends =
-        plan(kept.size(), part_trees, sizeof(CompactPart), obs_share, obs_most, "partition");
-    const auto cand_ends =
-        plan(order.size(), candidate_trees, sizeof(CompactBip), cand_share, cand_most, "candidate");
+    const size_t blocks = observations.group_partitions(kept, part_trees, obs_share);
+    const auto obs_ends = observations.batches(kept, part_trees, obs_share, "partition");
+    const auto cand_ends = candidates.batches(order, candidate_trees, cand_share, "candidate");
     auto mib = [](size_t bytes) { return std::to_string(bytes >> 20) + " MiB"; };
     log(cfg, "CUDA compact I2 in tiles: " + std::to_string(cand_ends.size()) +
                  " candidate batch(es) x " + std::to_string(obs_ends.size()) +
                  " partition batch(es) within " + mib(limit) + " (gene-tree side " +
-                 mib(obs_total) + ", candidate side " + mib(cand_total) + "), " +
-                 (wide ? "128-bit sums" : "64-bit sums"));
+                 mib(obs_total) + " in " + std::to_string(blocks) + " tree block(s), " +
+                 std::to_string(kept.size()) + " partitions; candidate side " + mib(cand_total) +
+                 "), " + (pruned ? "range-pruned, " : "") + (wide ? "128-bit sums" : "64-bit sums"));
     std::vector<Score> sums(ids.size(), 0);
     double kernels = 0;
     size_t tile = 0;
@@ -1557,6 +1792,10 @@ std::vector<Score> tiled_compact_i2_weights(const CandidateSpace &space,
                 {packed.bip(obs.sets, obs.child_sets[p.offset], obs.child_sets[p.offset + 1]),
                  p.frequency});
         }
+        std::vector<SideRanges> part_ranges;
+        std::vector<PruneClass> classes;
+        if (pruned)
+            classes = sort_parts(packed, rank, cfg.threads, part_ranges);
         const auto gene_side = packed.mark();
         for (size_t cb = 0, cb_begin = 0; cb < cand_ends.size(); cb_begin = cand_ends[cb++]) {
             const size_t count = cand_ends[cb] - cb_begin;
@@ -1565,22 +1804,24 @@ std::vector<Score> tiled_compact_i2_weights(const CandidateSpace &space,
                 const auto &s = space.splits[ids[order[k]]];
                 packed.candidates.push_back(packed.bip(space.sets, s.left, s.right));
             }
-            if (packed.bytes() > limit)
+            if (packed.bytes() + (pruned ? prune_bytes(packed) : 0) > limit)
                 throw CudaMemoryError("compact I2 tile exceeds its planned budget");
             const auto launched = std::chrono::steady_clock::now();
             {
                 DeviceCompact device;
                 device.upload(packed);
-                const bool by_block = count < 8192;
-                const unsigned blocks = static_cast<unsigned>(
-                    by_block ? count : (count + block_size - 1) / block_size);
+                const CompactKernel kernel = pruned ? CompactKernel::pruned :
+                    compact_by_block(count) ? CompactKernel::block : CompactKernel::thread;
+                if (pruned)
+                    device.upload_ranges(candidate_ranges(packed, rank, cfg.threads), part_ranges,
+                                         classes);
                 if (wide) {
                     DeviceArray<U128> scores(count);
                     if (s2_s3)
-                        launch_compact<true, true>(device, by_block, blocks, count,
+                        launch_compact<true, true>(device, kernel, count,
                                                    packed.parts.size(), scores.data());
                     else
-                        launch_compact<true, false>(device, by_block, blocks, count,
+                        launch_compact<true, false>(device, kernel, count,
                                                     packed.parts.size(), scores.data());
                     check(cudaGetLastError(), "launch tiled compact I2 128-bit weights");
                     std::vector<U128> host(count);
@@ -1590,10 +1831,10 @@ std::vector<Score> tiled_compact_i2_weights(const CandidateSpace &space,
                 } else {
                     DeviceArray<U64> scores(count);
                     if (s2_s3)
-                        launch_compact<false, true>(device, by_block, blocks, count,
+                        launch_compact<false, true>(device, kernel, count,
                                                     packed.parts.size(), scores.data());
                     else
-                        launch_compact<false, false>(device, by_block, blocks, count,
+                        launch_compact<false, false>(device, kernel, count,
                                                      packed.parts.size(), scores.data());
                     check(cudaGetLastError(), "launch tiled compact I2 64-bit weights");
                     std::vector<U64> host(count);
@@ -1999,10 +2240,100 @@ bool cuda_available(std::string *reason) {
     return true;
 }
 
+// An exact shortcut in front of the I2 weights: a split whose two sides hold
+// one species each (a cherry) covers no triplet, since f(a, b) = ab(a + b - 2)
+// is 0 for a, b <= 1. Its weight is 0 without scoring, and in the thread
+// kernel (one split per thread) the remaining splits fill fewer warps.
+//
+// Benchmark hooks (both give the same weights):
+// - STELAR_I2_ORDER=desc|asc scores the remaining splits by decreasing or
+//   increasing size instead of in the callers' order (warps of similar walks,
+//   at the cost of uneven blocks);
+// - STELAR_WEIGHT_BENCH=1 (or N) scores each call with at least 100,000 (or N)
+//   splits three times, with the thread, block and range-pruned compact
+//   kernels for every tile, logs the times, and checks that the weights agree.
+std::vector<Score> ordered_indexed_cuda_weights(const CandidateSpace &space,
+    const Observations &obs, const std::vector<Id> &ids, const Config &cfg) {
+    std::vector<Score> result(ids.size(), 0);
+    std::vector<std::pair<uint64_t, uint32_t>> keyed;
+    keyed.reserve(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const auto &s = space.splits[ids[i]];
+        const uint64_t a = space.sets.count(s.left), b = space.sets.count(s.right);
+        if (a <= 1 && b <= 1)
+            continue;
+        keyed.push_back({(a + b) << 32 | std::min(a, b), static_cast<uint32_t>(i)});
+    }
+    if (ids.size() >= 100000)
+        log(cfg, "CUDA I2 weights: " + std::to_string(ids.size() - keyed.size()) + " of " +
+                     std::to_string(ids.size()) + " splits are cherries (weight 0, not scored)");
+    auto score = [&](const std::string &order) {
+        auto sorted = keyed;
+        if (order == "asc")
+            std::sort(sorted.begin(), sorted.end());
+        else if (order == "desc")
+            std::sort(sorted.begin(), sorted.end(), [](const auto &x, const auto &y) {
+                return x.first != y.first ? x.first > y.first : x.second < y.second;
+            });
+        std::vector<Id> scored(sorted.size());
+        for (size_t k = 0; k < sorted.size(); ++k)
+            scored[k] = ids[sorted[k].second];
+        const auto weights = indexed_cuda_weights(space, obs, scored, cfg);
+        std::vector<Score> out(ids.size(), 0);
+        for (size_t k = 0; k < sorted.size(); ++k)
+            out[sorted[k].second] = weights[k];
+        return out;
+    };
+    const char *order = std::getenv("STELAR_I2_ORDER");
+    const char *bench = std::getenv("STELAR_WEIGHT_BENCH");
+    const unsigned long long bench_min = bench && *bench ? std::strtoull(bench, nullptr, 10) : 0;
+    if (bench_min && ids.size() >= (bench_min == 1 ? 100000ULL : bench_min)) {
+        const char *usual = kernel_name(compact_kernel(keyed.size(), cfg));
+        // STELAR_WEIGHT_BENCH_KERNELS: the kernels to compare, comma-separated
+        // (default thread,block,pruned); the first one's weights are returned.
+        std::vector<std::string> variants;
+        {
+            const char *list = std::getenv("STELAR_WEIGHT_BENCH_KERNELS");
+            std::stringstream in(list && *list ? list : "thread,block,pruned");
+            for (std::string name; std::getline(in, name, ',');)
+                if (name == "thread" || name == "block" || name == "pruned")
+                    variants.push_back(name);
+            if (variants.empty())
+                throw std::invalid_argument("STELAR_WEIGHT_BENCH_KERNELS names no kernel");
+        }
+        for (const std::string &variant : variants) {
+            const auto started = std::chrono::steady_clock::now();
+            kernel_override = kernel_name(variant == "pruned" ? CompactKernel::pruned :
+                                          variant == "block"  ? CompactKernel::block
+                                                              : CompactKernel::thread);
+            std::vector<Score> weights;
+            try {
+                weights = score(order ? order : "input");
+            } catch (...) {
+                kernel_override = nullptr;
+                throw;
+            }
+            kernel_override = nullptr;
+            log(cfg, "CUDA I2 weight bench: " + variant + " kernel" +
+                         (variant == usual ? " (default)" : "") + " " +
+                         std::to_string(std::chrono::duration<double>(
+                                            std::chrono::steady_clock::now() - started).count()) +
+                         " s");
+            if (variant == variants.front())
+                result = std::move(weights);
+            else if (weights != result)
+                throw std::runtime_error("CUDA I2 weight bench: the " + variant +
+                                         " kernel changed a weight");
+        }
+        return result;
+    }
+    return score(order ? order : "input");
+}
+
 std::vector<Score> cuda_weights(const CandidateSpace &space, const Observations &obs,
                                 const std::vector<Id> &ids, const Config &cfg) {
     if (space.sets.indexed() || obs.sets.indexed())
-        return indexed_cuda_weights(space, obs, ids, cfg);
+        return ordered_indexed_cuda_weights(space, obs, ids, cfg);
     std::vector<Score> result(ids.size(), 0);
     if (ids.empty() || obs.partitions.empty())
         return result;

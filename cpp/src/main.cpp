@@ -876,9 +876,11 @@ int execute(Config cfg) {
     if (cfg.mode == 3 && !cfg.score_only && cfg.taxa_file.empty() &&
         !cfg.option("--verify-parse") && !cfg.option("--verify-distance-matrix") &&
         !cfg.option("--verify-similarity-matrix") && !cfg.option("--verify-upgma")) {
+        // Only a regular file can be read again when a tree is not binary.
         const char *stream = std::getenv("STELAR_S3_STREAM_PARSE");
-        if (!stream || std::string(stream) != "0") {
-            streamed = read_compact_genes(preprocessing, reg, parsed);
+        std::error_code regular_error;
+        if ((!stream || std::string(stream) != "0") && fs::is_regular_file(preprocessing, regular_error)) {
+            streamed = read_compact_genes(preprocessing, reg, parsed, cfg.threads);
             if (!streamed)
                 reg = Registry{};
         }

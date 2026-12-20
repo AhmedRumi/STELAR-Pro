@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <istream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -69,6 +70,79 @@ Tree parse_newick(const std::string &, Registry &, bool register_names = true,
                   bool strip_copy_suffix = true);
 std::vector<Tree> read_trees(const std::string &, Registry &, bool register_names = true,
                              bool strip_copy_suffix = true);
+// A stream read in large blocks, for scanners that look at every character
+// but copy the ordinary ones in runs.
+class CharBlocks {
+    std::istream &in_;
+    std::vector<char> data_;
+    size_t at_ = 0, size_ = 0;
+
+  public:
+    explicit CharBlocks(std::istream &in, size_t bytes = size_t(1) << 22)
+        : in_(in), data_(std::max<size_t>(1, bytes)) {}
+    // Characters are available at data()[at()] up to data()[size()];
+    // false at the end of the stream.
+    bool fill() {
+        if (at_ < size_)
+            return true;
+        in_.read(data_.data(), std::streamsize(data_.size()));
+        size_ = size_t(in_.gcount());
+        at_ = 0;
+        return size_ > 0;
+    }
+    const char *data() const { return data_.data(); }
+    size_t at() const { return at_; }
+    size_t size() const { return size_; }
+    void skip(size_t count) { at_ += count; }
+    // istream::peek: the next character, or -1 at the end.
+    int peek() {
+        return fill() ? static_cast<unsigned char>(data_[at_]) : -1;
+    }
+};
+// Splits a stream into tree texts exactly as read_trees_each does: a text runs
+// to a ';' outside quotes and comments, inclusive. next() is false at the end
+// of the stream, leaving any unterminated remainder in `text`.
+class TreeTexts {
+    CharBlocks blocks_;
+
+  public:
+    explicit TreeTexts(std::istream &in, size_t bytes = size_t(1) << 22) : blocks_(in, bytes) {}
+    bool next(std::string &text) {
+        text.clear();
+        bool quoted = false;
+        int comment = 0;
+        while (blocks_.fill()) {
+            const char *begin = blocks_.data() + blocks_.at(), *end = blocks_.data() + blocks_.size();
+            const char *p = begin;
+            while (p < end && *p != '\'' && *p != '[' && *p != ']' && *p != ';')
+                ++p;
+            text.append(begin, p);
+            blocks_.skip(size_t(p - begin));
+            if (p == end)
+                continue;
+            const char c = *p;
+            blocks_.skip(1);
+            text += c;
+            if (c == '\'' && !comment) {
+                if (quoted && blocks_.peek() == '\'') {
+                    text += '\'';
+                    blocks_.skip(1);
+                    continue;
+                }
+                quoted = !quoted;
+            }
+            if (!quoted) {
+                if (c == '[')
+                    ++comment;
+                else if (c == ']')
+                    --comment;
+                if (c == ';' && !comment)
+                    return true;
+            }
+        }
+        return false;
+    }
+};
 // The trees of a file one at a time, in read_trees' order, until `each`
 // returns false.
 void read_trees_each(const std::string &, Registry &, const std::function<bool(Tree &&)> &each,
@@ -127,6 +201,10 @@ struct Config {
 };
 void log(const Config &, const std::string &);
 void parallel_for(size_t, int, const std::function<void(size_t)> &);
+// Bytes of RAM this process can still take now: MemAvailable, lowered to the
+// room left under a cgroup memory limit (a container sees the host's
+// /proc/meminfo). 0 when neither can be read.
+size_t available_memory_bytes();
 struct JavaRandom {
     uint64_t state;
     explicit JavaRandom(int64_t s) : state((uint64_t(s) ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1)) {}
@@ -167,8 +245,15 @@ class SetPool {
                     bool, const SetFingerprint &);
     Id intern_ranges(const std::shared_ptr<const IndexedTree> &,
                      const std::vector<RangeSpan> &, bool, const SetFingerprint &);
+    // The interned set equal to a range of a source tree, or none. Read-only,
+    // so lookups may run concurrently while nothing is interned.
+    Id find_range(const IndexedTree &, uint32_t, uint32_t, const SetFingerprint &) const;
     Id find_difference(Id parent, Id child) const;
     std::vector<Id> member_ids(Id) const;
+    // Calls visit(taxon) once for each species of the set without allocating.
+    // Bitset sets are visited in increasing order, I2 sets in source-leaf
+    // order (member_ids sorts them).
+    template <class Visit> void visit_members(Id, Visit &&) const;
     bool contains(Id, Id taxon) const;
     uint64_t first_hash(Id) const;
     // End canonical construction and release hashing-only tables. Membership
@@ -204,6 +289,30 @@ class SetPool {
     std::vector<Id> slots;
     void rehash(size_t);
 };
+template <class Visit> void SetPool::visit_members(Id id, Visit &&visit) const {
+    if (!indexed()) {
+        const Record &record = records[id];
+        const uint64_t *words = arena.data() + record.offset;
+        for (uint32_t w = 0; w < record.words; ++w)
+            for (uint64_t word = words[w]; word; word &= word - 1)
+                visit(static_cast<Id>(64 * w + __builtin_ctzll(word)));
+        return;
+    }
+    const IndexedRange &range = range_records[id];
+    const IndexedTree &tree = *indexed_trees[range.tree];
+    if (!range.range_count && !range.complement) {
+        // A species counts at its first copy in the range (as in member_ids).
+        for (uint32_t position = range.lo; position < range.hi; ++position) {
+            const Id previous = tree.previous[position];
+            if (previous == none || previous < range.lo)
+                visit(tree.leaves[position]);
+        }
+    } else {
+        for (Id taxon : tree.taxa)
+            if (contains(id, taxon))
+                visit(taxon);
+    }
+}
 struct Split {
     Id parent, left, right;
 };
@@ -493,6 +602,18 @@ class CudaPlacement {
     virtual ~CudaPlacement() = default;
     virtual std::vector<std::vector<PlacementNodeTotals>> evaluate(
         const std::vector<Id> &queries) = 0;
+    // The same totals, in storage owned by the scorer and overwritten by the
+    // next call. A scorer may keep its rows between calls: fresh rows of
+    // 48-byte totals for every backbone node cost more than the sums
+    // themselves once the backbone has thousands of vertices.
+    virtual const std::vector<std::vector<PlacementNodeTotals>> &evaluate_reused(
+        const std::vector<Id> &queries) {
+        reused_ = evaluate(queries);
+        return reused_;
+    }
+
+  protected:
+    std::vector<std::vector<PlacementNodeTotals>> reused_;
 };
 std::unique_ptr<CudaPlacement> make_cuda_placement(
     const PlacementIndexView &, const std::vector<Id> &backbone_leaves,

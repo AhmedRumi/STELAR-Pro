@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <set>
 #include <unistd.h>
 
@@ -325,6 +326,46 @@ void check_shared_colour_state() {
     }
 }
 
+// More species than one prefix span (4096), many of them missing from some
+// families: chunked colour indexes give the single-chunk arrays.
+void check_wide_colour_index() {
+    JavaRandom rng(97531);
+    const size_t taxa = 5000;
+    std::vector<Tree> genes;
+    for (int f = 0; f < 4; ++f) {
+        Tree gene;
+        std::vector<Id> active;
+        for (size_t leaf = 0; leaf < taxa; ++leaf)
+            if (rng.next_int(4))
+                active.push_back(gene.add_leaf(Id(leaf)));
+        for (int copy = 0; copy < 40; ++copy)
+            active.push_back(gene.add_leaf(Id(rng.next_int(int(taxa)))));
+        while (active.size() > 1) {
+            const size_t width = active.size() > 2 && rng.next_int(9) == 0 ? 3 : 2;
+            std::vector<Id> children;
+            for (size_t k = 0; k < width; ++k) {
+                const size_t at = rng.next_int(int(active.size()));
+                children.push_back(active[at]);
+                active.erase(active.begin() + at);
+            }
+            active.push_back(gene.add_internal(children, rng.next_int(4) ? SPECIATION : DUPLICATION));
+        }
+        gene.root = active[0];
+        gene.index();
+        genes.push_back(std::move(gene));
+    }
+    const Observations observed = build_observations(genes, Intersection::I2);
+    for (bool encode : {false, true}) {
+        const ColourIndex one(observed, taxa, encode);
+        for (int workers : {5, 16}) {
+            const ColourIndex chunked(observed, taxa, encode, workers);
+            assert(chunked.offsets == one.offsets && chunked.memberships == one.memberships);
+            assert(chunked.bytes == one.bytes && chunked.block_first == one.block_first &&
+                   chunked.block_at == one.block_at && chunked.part_of_child == one.part_of_child);
+        }
+    }
+}
+
 // The encoded colour index visits the same children in the same order as the
 // plain one, whole lists and from every block start, and scores the same.
 void check_encoded_colour_index() {
@@ -358,6 +399,44 @@ void check_encoded_colour_index() {
             assert(!plain.encoded && encoded.encoded && encoded.offsets == plain.offsets);
             assert(encoded.parts == plain.parts && encoded.part_of_child == plain.part_of_child);
             assert(encoded.frequency == plain.frequency && encoded.memberships.empty());
+            {
+                const auto bound = ColourIndex::chunk_bounds(observed, taxa, 8);
+                assert(bound.size() == 9 && bound.front() == 0 &&
+                       bound.back() == observed.child_sets.size());
+                assert(std::is_sorted(bound.begin(), bound.end()) && bound[4] > 0 &&
+                       bound[4] < bound.back());
+            }
+            for (int workers : {2, 3, 8, 64}) {
+                // Chunked builds give the arrays of the single-chunk build,
+                // also with more chunks than the work fills (empty chunks).
+                const ColourIndex plain_k(observed, taxa, false, workers);
+                const ColourIndex encoded_k(observed, taxa, true, workers);
+                assert(plain_k.offsets == plain.offsets && plain_k.memberships == plain.memberships);
+                assert(plain_k.parts == plain.parts && plain_k.part_of_child == plain.part_of_child);
+                assert(plain_k.frequency == plain.frequency);
+                assert(encoded_k.offsets == encoded.offsets && encoded_k.bytes == encoded.bytes);
+                assert(encoded_k.block_first == encoded.block_first &&
+                       encoded_k.block_at == encoded.block_at);
+            }
+            {
+                // Independent reference from the sorted member lists; and the
+                // allocation-free visit lists each set's species once.
+                std::vector<std::vector<Id>> lists(taxa);
+                for (Id child = 0; child < observed.child_sets.size(); ++child) {
+                    const Id set = observed.child_sets[child];
+                    std::vector<Id> visited;
+                    observed.sets.visit_members(set, [&](Id taxon) { visited.push_back(taxon); });
+                    std::sort(visited.begin(), visited.end());
+                    assert(visited == observed.sets.member_ids(set));
+                    for (Id taxon : visited)
+                        lists[taxon].push_back(child);
+                }
+                for (Id taxon = 0; taxon < taxa; ++taxon) {
+                    std::vector<Id> a;
+                    plain.visit(taxon, [&](Id child) { a.push_back(child); });
+                    assert(a == lists[taxon]);
+                }
+            }
             uint64_t longest = 0;
             for (Id taxon = 0; taxon < taxa; ++taxon) {
                 const uint64_t begin = plain.offsets[taxon], end = plain.offsets[taxon + 1];
@@ -478,18 +557,22 @@ void check_streamed_parse() {
     Registry held_registry, parsed_registry;
     const std::vector<Tree> held = read_trees(path.string(), held_registry);
     CompactGenes parsed;
-    assert(read_compact_genes(path.string(), parsed_registry, parsed));
-    assert(parsed_registry.names == held_registry.names && parsed.size() == held.size());
-    for (size_t t = 0; t < held.size(); ++t) {
-        Tree rebuilt;
-        parsed.tree(t, rebuilt);
-        const Tree &x = held[t];
-        assert(rebuilt.root == x.root && rebuilt.leaves == x.leaves && !rebuilt.scoped &&
-               rebuilt.missing.empty() && rebuilt.nodes.size() == x.nodes.size());
-        for (size_t i = 0; i < x.nodes.size(); ++i) {
-            const Node &a = rebuilt.nodes[i], &b = x.nodes[i];
-            assert(a.parent == b.parent && a.child == b.child && a.next == b.next &&
-                   a.taxon == b.taxon && a.lo == b.lo && a.hi == b.hi && a.event == b.event);
+    // Windows of trees parsed in parallel register the species in the same order.
+    for (int threads : {3, 8, 1}) {
+        parsed_registry = Registry{};
+        assert(read_compact_genes(path.string(), parsed_registry, parsed, threads));
+        assert(parsed_registry.names == held_registry.names && parsed.size() == held.size());
+        for (size_t t = 0; t < held.size(); ++t) {
+            Tree rebuilt;
+            parsed.tree(t, rebuilt);
+            const Tree &x = held[t];
+            assert(rebuilt.root == x.root && rebuilt.leaves == x.leaves && !rebuilt.scoped &&
+                   rebuilt.missing.empty() && rebuilt.nodes.size() == x.nodes.size());
+            for (size_t i = 0; i < x.nodes.size(); ++i) {
+                const Node &a = rebuilt.nodes[i], &b = x.nodes[i];
+                assert(a.parent == b.parent && a.child == b.child && a.next == b.next &&
+                       a.taxon == b.taxon && a.lo == b.lo && a.hi == b.hi && a.event == b.event);
+            }
         }
     }
     const CompactGeneTrees source(parsed);
@@ -544,6 +627,23 @@ void check_streamed_parse() {
     write(text + "((t1,t2,t3),t4);\n");
     Registry other;
     assert(!read_compact_genes(path.string(), other, parsed) && parsed.size() == 0);
+    assert(!read_compact_genes(path.string(), other = Registry{}, parsed, 4) && parsed.size() == 0);
+    // Trees parsed in parallel still fail in file order: a polytomy before a
+    // malformed tree gives no compact form, and of two malformed trees the
+    // first one's error is reported.
+    write("((t1,t2),t3);(t1,t2,t3);(t4,);\n");
+    assert(!read_compact_genes(path.string(), other = Registry{}, parsed, 4) && parsed.size() == 0);
+    write("((t1,t2),t3);(t1,);t2);(t3,t4));\n");
+    auto error_of = [&](int threads) {
+        try {
+            Registry fresh;
+            read_compact_genes(path.string(), fresh, parsed, threads);
+        } catch (const std::exception &error) {
+            return std::string(error.what());
+        }
+        return std::string("no error");
+    };
+    assert(error_of(1) != "no error" && error_of(4) == error_of(1) && error_of(2) == error_of(1));
     std::filesystem::remove(path);
 }
 
@@ -645,6 +745,154 @@ void check_completion_streaming() {
     }
 }
 
+// The NNI refinement as first written: a full refresh and a rescan from the
+// first postorder node before every move, six invalidated choices per move,
+// and the per-evaluation colour state.
+void reference_nni(GreedyTree &tree, const ColourIndex &index) {
+    const int limit = nni_move_limit(index.taxa);
+    ColourState<uint32_t> scorer(index);
+    std::vector<int> cache(tree.nodes.size(), INT_MIN);
+    for (int move = 0; move < limit; ++move) {
+        tree.refresh();
+        Id parent = none;
+        int choice = 0;
+        for (Id node : tree.postorder) {
+            if (cache[node] == INT_MIN)
+                cache[node] = nni_choice(tree, node, scorer);
+            if (cache[node]) {
+                parent = node;
+                choice = cache[node];
+                break;
+            }
+        }
+        if (parent == none)
+            break;
+        GreedyNode &p = tree.nodes[parent];
+        bool first = choice <= 2;
+        Id child = first ? p.left : p.right;
+        Id sibling = first ? p.right : p.left;
+        Id a = tree.nodes[child].left, b = tree.nodes[child].right;
+        Id grandparent = p.parent;
+        Id moved = (choice & 1) ? b : a, kept = (choice & 1) ? a : b;
+        tree.nodes[child].left = kept;
+        tree.nodes[child].right = sibling;
+        tree.nodes[kept].parent = tree.nodes[sibling].parent = child;
+        if (first)
+            p.right = moved;
+        else
+            p.left = moved;
+        tree.nodes[moved].parent = parent;
+        for (Id changed : {grandparent, parent, child, sibling, a, b})
+            if (changed != none)
+                cache[changed] = INT_MIN;
+    }
+    tree.refresh();
+}
+
+// refine_nni (subtree refresh, resumed scan, three invalidated choices,
+// shared colour state over changed species only) makes the same moves as the
+// reference on random multi-copy families and random guide trees, with one
+// and several workers, and leaves the same layout as a full refresh.
+void check_nni_against_reference() {
+    JavaRandom rng(90210);
+    size_t moves = 0;
+    for (int trial = 0; trial < 10; ++trial) {
+        const size_t taxa = 100 + rng.next_int(300);
+        std::vector<Tree> genes;
+        for (int f = 0, families = 2 + rng.next_int(10); f < families; ++f) {
+            Tree gene;
+            std::vector<Id> active;
+            for (int i = 0, leaves = int(taxa / 2) + rng.next_int(int(taxa)); i < leaves; ++i)
+                active.push_back(gene.add_leaf(Id(rng.next_int(int(taxa)))));
+            while (active.size() > 1) {
+                const size_t width = active.size() > 2 && rng.next_int(6) == 0 ? 3 : 2;
+                std::vector<Id> children;
+                for (size_t k = 0; k < width; ++k) {
+                    const size_t at = rng.next_int(int(active.size()));
+                    children.push_back(active[at]);
+                    active.erase(active.begin() + at);
+                }
+                active.push_back(gene.add_internal(children, rng.next_int(3) ? SPECIATION : DUPLICATION));
+            }
+            gene.root = active[0];
+            gene.index();
+            genes.push_back(std::move(gene));
+        }
+        const Observations observed = build_observations(genes, trial % 2 ? Intersection::I2 : Intersection::I1);
+        const ColourIndex index(observed, taxa, trial % 3 == 0);
+        GreedyTree guide(taxa);
+        {
+            std::vector<Id> active;
+            for (Id x = 0; x < taxa; ++x)
+                active.push_back(guide.leaf(x));
+            while (active.size() > 1) {
+                // Mostly local joins, so that the guide is deep and uneven.
+                const size_t a = rng.next_int(4) ? active.size() - 1 : rng.next_int(int(active.size()));
+                const Id left = active[a];
+                active.erase(active.begin() + a);
+                const size_t b = rng.next_int(int(active.size()));
+                const Id right = active[b];
+                active.erase(active.begin() + b);
+                active.push_back(guide.joint(left, right));
+            }
+            guide.root = active[0];
+            guide.refresh();
+        }
+        GreedyTree expected = guide;
+        reference_nni(expected, index);
+        for (int threads : {1, 4}) {
+            GreedyTree tree = guide;
+            Config cfg;
+            cfg.quiet = true;
+            cfg.threads = threads;
+            refine_nni(tree, index, cfg);
+            for (size_t id = 0; id < tree.nodes.size(); ++id) {
+                const GreedyNode &x = tree.nodes[id], &y = expected.nodes[id];
+                assert(x.left == y.left && x.right == y.right && x.parent == y.parent);
+                assert(x.lo == y.lo && x.hi == y.hi);
+            }
+            assert(tree.leaves == expected.leaves && tree.postorder == expected.postorder &&
+                   tree.preorder == expected.preorder);
+        }
+        for (size_t id = 0; id < guide.nodes.size(); ++id) {
+            const GreedyNode &x = guide.nodes[id], &y = expected.nodes[id];
+            moves += x.left != y.left || x.right != y.right;
+        }
+        // Random rotations: the subtree layout equals a full refresh.
+        GreedyTree tree = guide;
+        std::vector<Id> internal;
+        for (Id id : tree.postorder)
+            if (!tree.nodes[id].leaf())
+                internal.push_back(id);
+        for (int step = 0; step < 300; ++step) {
+            const Id parent = internal[rng.next_int(int(internal.size()))];
+            GreedyNode &p = tree.nodes[parent];
+            const bool first = rng.next_int(2);
+            const Id child = first ? p.left : p.right, sibling = first ? p.right : p.left;
+            if (tree.nodes[child].leaf())
+                continue;
+            const bool swap = rng.next_int(2);
+            const Id a = tree.nodes[child].left, b = tree.nodes[child].right;
+            const Id moved = swap ? b : a, kept = swap ? a : b;
+            tree.nodes[child].left = kept;
+            tree.nodes[child].right = sibling;
+            tree.nodes[kept].parent = tree.nodes[sibling].parent = child;
+            (first ? p.right : p.left) = moved;
+            tree.nodes[moved].parent = parent;
+            tree.refresh_subtree(parent);
+            GreedyTree full = tree;
+            full.refresh();
+            assert(tree.leaves == full.leaves && tree.postorder == full.postorder &&
+                   tree.preorder == full.preorder && tree.post_at == full.post_at &&
+                   tree.pre_at == full.pre_at);
+            for (size_t id = 0; id < tree.nodes.size(); ++id)
+                assert(tree.nodes[id].lo == full.nodes[id].lo && tree.nodes[id].hi == full.nodes[id].hi);
+            assert(tree.post_begin(parent) + 2 * (p.hi - p.lo) - 2 == tree.post_at[parent]);
+        }
+    }
+    assert(moves > 100);
+}
+
 void check_parallel_group_trees() {
     Registry registry;
     Tree base = parse_newick("((a,b),(c,(d,e)));", registry);
@@ -674,23 +922,84 @@ void check_parallel_group_trees() {
     expected.refresh();
     Config cfg;
     cfg.quiet = true;
-    for (int threads : {1, 4}) {
-        cfg.threads = threads;
-        auto sources = matrices;
-        GreedyTree actual = initial;
-        assert(attach_partition_groups(actual, groups, edges, sources, cfg) == 4);
-        for (const Matrix &released : sources)
-            assert(released.values.empty());
-        actual.refresh();
-        assert(newick(actual.export_tree(), registry) == newick(expected.export_tree(), registry));
-        assert(actual.nodes.size() == expected.nodes.size());
-        for (size_t i = 0; i < actual.nodes.size(); ++i) {
-            assert(actual.nodes[i].left == expected.nodes[i].left);
-            assert(actual.nodes[i].right == expected.nodes[i].right);
-            assert(actual.nodes[i].parent == expected.nodes[i].parent);
-            assert(actual.nodes[i].taxon == expected.nodes[i].taxon);
+    // Budget 0 is the default (a share of available memory). 1 byte makes
+    // every group wait until it runs alone; 64*16*2 admits two 4-leaf groups.
+    for (size_t budget : {size_t(0), size_t(1), size_t(64 * 16 * 2)})
+        for (int threads : {1, 4, 8}) {
+            cfg.threads = threads;
+            auto sources = matrices;
+            GreedyTree actual = initial;
+            assert(attach_partition_groups(actual, groups, edges, sources, cfg, budget) == 4);
+            for (const Matrix &released : sources)
+                assert(released.values.empty());
+            actual.refresh();
+            assert(newick(actual.export_tree(), registry) == newick(expected.export_tree(), registry));
+            assert(actual.nodes.size() == expected.nodes.size());
+            for (size_t i = 0; i < actual.nodes.size(); ++i) {
+                assert(actual.nodes[i].left == expected.nodes[i].left);
+                assert(actual.nodes[i].right == expected.nodes[i].right);
+                assert(actual.nodes[i].parent == expected.nodes[i].parent);
+                assert(actual.nodes[i].taxon == expected.nodes[i].taxon);
+            }
         }
+}
+
+// Many groups of mixed sizes: admission by charge (largest first, several
+// waiting) must give node-identical trees to the serial build.
+std::string balanced(Id first, Id end);
+void check_admitted_group_trees() {
+    std::mt19937 random(20261220);
+    const size_t taxa = 600;
+    Registry registry;
+    for (size_t t = 0; t < taxa; ++t)
+        registry.add("s" + std::to_string(t));
+    std::vector<Id> identity(taxa);
+    std::iota(identity.begin(), identity.end(), 0);
+    GreedyTree initial(taxa);
+    initial.import(parse_newick(balanced(0, 40), registry), identity);
+    const auto edges = initial.preorder;
+    std::vector<std::vector<Id>> groups(edges.size());
+    Id next = 40;
+    for (size_t i = 0; i < groups.size() && next < taxa; ++i) {
+        if (random() % 4 == 0)
+            continue;
+        const size_t size = std::min<size_t>(taxa - next, 1 + random() % (i % 5 == 0 ? 90 : 12));
+        for (size_t k = 0; k < size; ++k)
+            groups[i].push_back(next++);
     }
+    std::vector<Matrix> matrices;
+    for (const auto &group : groups) {
+        matrices.emplace_back(group.size() >= 3 ? group.size() : 0);
+        for (size_t a = 0; a < matrices.back().n; ++a)
+            for (size_t b = 0; b < a; ++b)
+                matrices.back().set(a, b, double(random() % 7));
+    }
+    GreedyTree expected = initial;
+    size_t nonempty = 0, largest = 0;
+    for (size_t i = 0; i < groups.size(); ++i)
+        if (!groups[i].empty()) {
+            ++nonempty;
+            largest = std::max(largest, groups[i].size());
+            attach_partition(expected, edges[i], group_upgma(expected, groups[i], matrices[i]));
+        }
+    expected.refresh();
+    Config cfg;
+    cfg.quiet = true;
+    for (size_t budget : {size_t(0), size_t(1), 64 * largest * largest, 64 * largest * largest / 3})
+        for (int threads : {1, 3, 8}) {
+            cfg.threads = threads;
+            auto sources = matrices;
+            GreedyTree actual = initial;
+            assert(attach_partition_groups(actual, groups, edges, sources, cfg, budget) == nonempty);
+            actual.refresh();
+            assert(actual.nodes.size() == expected.nodes.size());
+            for (size_t i = 0; i < actual.nodes.size(); ++i) {
+                assert(actual.nodes[i].left == expected.nodes[i].left);
+                assert(actual.nodes[i].right == expected.nodes[i].right);
+                assert(actual.nodes[i].parent == expected.nodes[i].parent);
+                assert(actual.nodes[i].taxon == expected.nodes[i].taxon);
+            }
+        }
 }
 
 std::string balanced(Id first, Id end) {
@@ -904,7 +1213,9 @@ int main() {
     check_group_matrices();
     check_parallel_group_matrices();
     check_shared_colour_state();
+    check_nni_against_reference();
     check_encoded_colour_index();
+    check_wide_colour_index();
     check_streamed_parse();
     check_completion_streaming();
     check_compact_components();
@@ -918,6 +1229,7 @@ int main() {
         assert(CompactGenes::build(genes, LeafSpecies::of(genes), compact_genes));
     }
     check_parallel_group_trees();
+    check_admitted_group_trees();
     check_full_path(Intersection::I1);
     check_full_path(Intersection::I2);
     std::cout << "S3 tests passed: insertion deltas, multicopy/polytomy colour scores (serial and shared state), "

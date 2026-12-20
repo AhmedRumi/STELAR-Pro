@@ -79,6 +79,54 @@ static void same_candidates(CandidateSpace &a, CandidateSpace &b) {
     }
 }
 
+// I2 interning (parallel lookups, serial commit of new sets and partitions)
+// against the unchanged bitset path: on binary multi-copy families both give
+// the same set identifiers in the same order, the same species per set, and
+// the same partitions with the same multiplicities, for every window size.
+static void indexed_interning_matches_bitsets() {
+    JavaRandom rng(7171);
+    for (int trial = 0; trial < 6; ++trial) {
+        const size_t taxa = 20 + rng.next_int(200);
+        std::vector<Tree> genes;
+        for (int f = 0, families = 20 + rng.next_int(60); f < families; ++f) {
+            Tree gene;
+            std::vector<Id> active;
+            // Few distinct shapes, so that sets and partitions repeat across families.
+            const int leaves = 2 + rng.next_int(int(taxa));
+            for (int i = 0; i < leaves; ++i)
+                active.push_back(gene.add_leaf(Id(rng.next_int(int(taxa)))));
+            while (active.size() > 1) {
+                const size_t at = rng.next_int(3) ? active.size() - 2 : rng.next_int(int(active.size() - 1));
+                const Id left = active[at], right = active[at + 1];
+                active.erase(active.begin() + at, active.begin() + at + 2);
+                active.insert(active.begin() + at,
+                              gene.add_internal({left, right}, rng.next_int(5) ? SPECIATION : DUPLICATION));
+            }
+            gene.root = active[0];
+            gene.index();
+            genes.push_back(std::move(gene));
+            if (rng.next_int(3) == 0)
+                genes.push_back(genes[rng.next_int(int(genes.size()))]);
+        }
+        const auto dense = build_observations(genes, Intersection::I1, 1);
+        for (int threads : {1, 3, 8}) {
+            const auto indexed = build_observations(genes, Intersection::I2, threads);
+            check(indexed.child_sets == dense.child_sets &&
+                      indexed.partitions.size() == dense.partitions.size() &&
+                      indexed.sets.records.size() == dense.sets.records.size(),
+                  "I2 interning changed set or partition identifiers");
+            for (size_t i = 0; i < dense.partitions.size(); ++i) {
+                const auto &x = dense.partitions[i], &y = indexed.partitions[i];
+                check(x.offset == y.offset && x.children == y.children && x.frequency == y.frequency,
+                      "I2 interning changed partition multiplicity");
+            }
+            for (Id id = 0; id < dense.sets.records.size(); ++id)
+                check(indexed.sets.member_ids(id) == members(dense.sets.bits(id)),
+                      "I2 interning changed a canonical species set");
+        }
+    }
+}
+
 static void parallel_preparation() {
     Registry registry;
     std::vector<Tree> templates;
@@ -241,6 +289,7 @@ int main() {
             rejected = true;
         }
         check(rejected, "malformed Newick must be rejected");
+        indexed_interning_matches_bitsets();
         std::atomic<size_t> tasks{0};
         for (int threads : {4, 2, 1, 4})
             parallel_for(23, threads,
