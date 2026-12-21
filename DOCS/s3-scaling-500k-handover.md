@@ -1,8 +1,8 @@
 # S3 scaling to 500K and beyond: what broke, what changed, results
 
-Branch `stelar-pro-new`, base `4d8e722`. The changes are in the working tree and are not yet committed.
+Branch `stelar-pro-new`, base `4d8e722`. The S3 changes are commit `a7fae99`. Section 8 describes the later port of these changes to S2.
 Every change keeps the output exact: the inferred tree is byte-identical to the one the earlier code infers for the same input.
-All runs below are **S3** (`--search-space s3`). S2 was not changed in this work.
+All runs in sections 1 to 7 are **S3** (`--search-space s3`). Section 8 covers S2.
 
 ## 1. Results
 
@@ -51,9 +51,9 @@ From the co-author's analysis of the stopped S3 1M run, compared with the Dec 15
 ### Final scoring (`cpp/cuda/backend.cu`, new `cpp/include/stelar/compact_tiles.hpp`)
 
 - **Block-pair tiling.** The gene trees are cut into blocks whose packed size fits a share of the layout limit. Each partition goes to the tile of its pair (block of side A, block of side B), and the tiles are ordered by tree pair. A tile packs at most two blocks, so there are at most b(b+1)/2 + 1 tiles. S3 500K needs 3 tiles.
-- **Range-pruned kernel, the S3 default.** Species get ranks from the leaf order of the candidate tree with the most species. Every side of a candidate and of a partition gets the [min, max] interval of its ranks. Partitions are sorted by a power-of-two width class and then by their low end. One warp per candidate binary-searches, in each class, the partitions whose interval can meet the candidate's, and scores a partition only when the side intervals allow a nonzero term. Each term is f(a, b) = a b (a + b - 2) with a and b the sizes of two side intersections, so it is zero when either intersection is empty. A skipped partition therefore contributes exactly zero, and the integer sums are unchanged. At 10K only 0.11% of candidate-partition pairs pass the test.
+- **Range-pruned kernel, the S2 and S3 default.** Species get ranks from the leaf order of the candidate tree with the most species. Every side of a candidate and of a partition gets the [min, max] interval of its ranks. Partitions are sorted by a power-of-two width class and then by their low end. One warp per candidate binary-searches, in each class, the partitions whose interval can meet the candidate's, and scores a partition only when the side intervals allow a nonzero term. Each term is f(a, b) = a b (a + b - 2) with a and b the sizes of two side intersections, so it is zero when either intersection is empty. A skipped partition therefore contributes exactly zero, and the integer sums are unchanged. At 10K only 0.11% of candidate-partition pairs pass the test.
 - **Cherries.** A candidate whose two sides are single species has weight 0 and is not scored.
-- **Kernel choice.** `STELAR_COMPACT_KERNEL=pruned|block|thread` overrides the default. The default is pruned in S3, and otherwise block below 8,192 candidates and thread above.
+- **Kernel choice.** `STELAR_COMPACT_KERNEL=pruned|block|thread` overrides the default. The default is pruned in S2 and S3 (in S2 since section 8), and otherwise block below 8,192 candidates and thread above.
 
 ### Memory caps (`cpp/src/core.cpp`, `cpp/include/stelar/preprocessing.hpp`, `cpp/src/s6.cpp`)
 
@@ -115,7 +115,7 @@ STELAR_LOG_RSS=1 cpp/bin/stelar-pro-cpp -i all_gt.tre -o out.tre \
 
 | Variable | Effect |
 |---|---|
-| `STELAR_COMPACT_KERNEL=pruned\|block\|thread` | Final-scoring kernel (pruned by default in S3) |
+| `STELAR_COMPACT_KERNEL=pruned\|block\|thread` | Final-scoring kernel (pruned by default in S2 and S3) |
 | `STELAR_COMPACT_LIMIT_MB=x` | Compact layout limit in MiB (fractions allowed), for example to force tiles |
 | `STELAR_WEIGHT_BENCH=N` | For weight calls with at least N candidates, time each kernel and check that they agree |
 | `STELAR_WEIGHT_BENCH_KERNELS=a,b` | Kernels for that benchmark. The first one's weights are returned |
@@ -129,9 +129,56 @@ Ordered by their share of the new S3 500K run.
 2. **Placements and partition matrices (21%).** Dense placement plans the forest again in each of its 5 passes. Its host part (37 s per round) could cache the plan across passes.
 3. **Final scoring (13%).** The fit check and tile planning take 106 s on one core and could run in parallel. Tiles of cross-tree partitions prune worse (tile 3 at 500K took 160 s for 6.3M partitions, tile 1 82 s for 48M). A species order from more than one candidate tree may help.
 4. **Observation preparation (10%).** It still runs at 6.5 cores because the novel sets are interned serially.
-5. **S2.** None of these changes targets S2. The pruned kernel is exact for any species order and could be tried in S2, and S2's tiles could choose the block or thread kernel by occupancy (problem doc, section 3).
+5. **S2.** Done, see section 8.
 
 ## 7. Run records
 
 The logs, per-phase CPU and GPU samples, queue scripts and build and test logs of these runs are in
 `/home/aaniksahaa/research/stelar-pro-vast-runs/vast-20261220/`, outside this repository (`runs/e2-250k-new10`, `runs/e3-500k-s3`, `runs/e4-500k-new10`, `runs/milestones.txt`).
+
+## 8. S2 and identity on varied model conditions
+
+After the S3 work, the S3 output was checked against the earlier code on varied model conditions, and the changes that apply to S2 were ported to it.
+The runs below used a lab desktop with an RTX 4090 (24 GB), 24 cores and 31 GB of RAM, with `--intersection I2 --gpu-strict -t 16`.
+
+### Identity on varied model conditions
+
+SimPhy-X 13ccb97 (fast mode) data sets of 1,000 gene trees, with the protocol of `DOCS/scalability-simulation-setup.md` except for the varied parameter:
+
+- 500 species with duplication 1, loss 1 and population 47M, and one variation of it at a time: no duplication, loss 0.1, duplication 5, population 9.5M (low ILS), population 237M (high ILS), and 100 gene trees. S3 ran two replicates of each, S2 the first.
+- 2K and 5K species with duplication 1 and loss 1 (S3 on both, S2 on 2K).
+
+The old code `4d8e722` and the new code gave byte-identical trees on all 23 runs (S3 on 16, S2 on 7). This holds both for `1c0619f` and for the S2 changes below.
+
+### S2 results
+
+S2 data sets of 1,000 gene trees (duplication 1, loss 1, population about 46M, seed 9644), same machine for every run:
+
+| Species | Wall, old `4d8e722` | Wall, new | Weights (s) | Candidate insertion (s) | Peak RAM (GiB) | Output md5 |
+|---|---|---|---|---|---|---|
+| 10K | 1:50 | **0:20** | 72.2 to 4.2 | 17.4 to 5.0 | 2.75 to 2.37 | 38c54bb66794 (same) |
+| 20K | 5:05 | **0:43** | 223.2 to 9.0 | 40.1 to 10.9 | 5.16 to 4.99 | 304f4771384d (same) |
+| 50K | 32:47 | **2:23** | 1,735.9 to 41.1 | 111.6 to 26.9 | 19.31 to 17.98 | 38c49653eb6c (same) |
+
+### S2 changes
+
+- **Final scoring** (`cpp/cuda/backend.cu`). The range-pruned kernel of section 3 is now the default in S2 too. When pruned tiles do not fit, the tiles are scored again without pruning before the general indexed path is tried. A failed allocation no longer leaves its error behind for the next launch check. The tile sort keeps a warp of headroom below 2^32 partitions.
+- **Tree reading** (`cpp/src/core.cpp`, `cpp/src/main.cpp`, `cpp/include/stelar/compact.hpp`). The gene trees that are not streamed (S1, S2 and the non-binary S3 fallback) are parsed in parallel windows, with a registry per tree merged in input order, as in section 3. The compact reader now uses the same code.
+- **Candidate insertion** (`cpp/src/indexed.cpp`, `CandidateSpace::has_split`, `SetPool::only_with`). S2 inserts about 250K completed DISCO components at 20K species, and the lookups of their sets in the pool used to compare members, at a cost of the set size per node.
+  - Windows of trees are prepared and looked up in parallel, and only the sets that were not in the pool before the window are interned serially, in tree order (as for observations in section 3). A window stays within a sixteenth of the free memory beyond one tree per worker.
+  - In a tree whose leaves are distinct species, a node's fingerprint is the sum of its children's, so no occurrence bags are built.
+  - Entries whose set is already there and marked, and splits already there, skip the serial pass, since these flags and splits are only ever added.
+  - A child entry takes the set of the child's own node entry. When the two sides of a binary node already form a split, their union is in the pool, because every split is added with the union of its sides as its parent. If one set alone has the node's fingerprint, that is the node's set, and no members are compared. Otherwise the members are compared as before.
+  - At 20K the serial pass went from 15.3 s to 1.2 s. The remaining time is the largest component of each window (critical path 9.2 s of 9.3 s).
+
+### S2 verification
+
+- `make test` (33 parity cases, with a Java 21 reference build) and `make test-gpu` pass on an RTX 4090. New tests:
+  - `random_candidate_insertion`: parallel insertion of 600 random single-copy and multi-copy trees, with polytomies and duplications, against serial insertion, for both settings of `original`.
+  - Parallel candidate insertion with 1 to 64 workers on the earlier fixture.
+  - Parallel tree reading with 1 to 64 workers against serial reading, including quoted names, comments and a malformed file.
+  - Pruned-tile fallback: the tile limit is bisected to the smallest one that fits pruned tiles (8,638 bytes on the fixture), and just below it the unpruned tiles must give the oracle's weights.
+- A tile-limit sweep on 2K S2 and S3 (64, 8 and 2 MiB in tiles, 0.03 and 0 MiB through the unpruned retry and the general path) gave the same trees.
+- Two independent read-only code reviews of these changes found no exactness problem. Their robustness findings are fixed: memory caps for both windows, the unpruned retry, CUDA error clearing, bounds and freeze guards.
+
+The run logs and summaries (`summary.tsv`, `summary-new5.tsv`) are in `~/phylogeny/stelar-pro-oldnew-20261221` on the lab desktop, outside this repository.
