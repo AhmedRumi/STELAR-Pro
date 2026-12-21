@@ -127,6 +127,53 @@ static void indexed_interning_matches_bitsets() {
     }
 }
 
+// Parallel candidate insertion against serial add_tree on random trees: most
+// sets and splits come again (few species, many trees), single-copy and
+// multi-copy trees alternate, and some nodes are polytomies or duplications.
+static void random_candidate_insertion() {
+    std::mt19937 random(20261221);
+    Registry registry;
+    for (int t = 0; t < 24; ++t)
+        registry.add("t" + std::to_string(t));
+    auto random_newick = [&](bool repeated) {
+        std::vector<std::string> parts;
+        const size_t leaves = 2 + random() % 22;
+        std::vector<int> order(24);
+        std::iota(order.begin(), order.end(), 0);
+        std::shuffle(order.begin(), order.end(), random);
+        for (size_t i = 0; i < leaves; ++i)
+            parts.push_back("t" + std::to_string(repeated && i % 3 == 2 ? order[random() % i]
+                                                                       : order[i]));
+        while (parts.size() > 1) {
+            const size_t take = std::min<size_t>(parts.size(), random() % 5 == 0 ? 3 : 2);
+            const size_t at = random() % (parts.size() - take + 1);
+            std::string merged = "(";
+            for (size_t k = 0; k < take; ++k)
+                merged += (k ? "," : "") + parts[at + k];
+            merged += random() % 4 == 0 ? ")D" : ")S";
+            parts.erase(parts.begin() + at, parts.begin() + at + take);
+            parts.insert(parts.begin() + at, merged);
+        }
+        return parts.front() + ";";
+    };
+    std::vector<Tree> genes;
+    for (int g = 0; g < 600; ++g)
+        genes.push_back(parse_newick(random_newick(g % 5 == 4), registry, true, false));
+    for (bool original : {false, true}) {
+        CandidateSpace expected(registry.size(), Intersection::I2);
+        for (const auto &gene : genes)
+            expected.add_tree(gene, original);
+        for (int threads : {3, 16}) {
+            CandidateSpace parallel(registry.size(), Intersection::I2);
+            parallel.add_trees(genes, original, threads, 0, 250);
+            parallel.add_trees(genes, original, threads, 250);
+            same_candidates(expected, parallel);
+        }
+    }
+    std::cout << "Random parallel I2 candidate insertion (600 trees, single- and multi-copy): "
+                 "exact IDs, eligibility and splits PASS\n";
+}
+
 static void parallel_preparation() {
     Registry registry;
     std::vector<Tree> templates;
@@ -167,7 +214,7 @@ static void parallel_preparation() {
             CandidateSpace expected_candidates(registry.size(), mode);
             for (const auto &gene : genes)
                 expected_candidates.add_tree(gene, original);
-            for (int threads : {1, 4, 7, 4}) {
+            for (int threads : {1, 4, 7, 16, 64, 4}) {
                 CandidateSpace parallel(registry.size(), mode);
                 parallel.add_trees(genes, original, threads, 0, 37);
                 parallel.add_trees(genes, original, threads, 37);
@@ -309,6 +356,7 @@ int main() {
         parallel_for(19, 3, [&](size_t) { ++tasks; });
         check(tasks == 19, "pool remains usable after a failed task");
         parallel_preparation();
+        random_candidate_insertion();
         frozen_scoring();
         SetPool pool;
         const Id a = pool.intern({1, 2, 0, 0});

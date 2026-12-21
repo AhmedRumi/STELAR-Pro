@@ -27,8 +27,12 @@ struct U128 {
 static_assert(sizeof(U128) == 16, "two-limb score layout");
 
 void check(cudaError_t e, const char *what) {
-    if (e == cudaErrorMemoryAllocation)
+    if (e == cudaErrorMemoryAllocation) {
+        // A failed allocation also stays as the last error. Clear it, so that
+        // a smaller retry's launch checks do not report it again.
+        cudaGetLastError();
         throw CudaMemoryError(std::string("CUDA ") + what + ": " + cudaGetErrorString(e));
+    }
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("CUDA ") + what + ": " + cudaGetErrorString(e));
 }
@@ -126,11 +130,12 @@ size_t compact_limit(const Config &cfg) {
     return limit;
 }
 // The compact and flat weight kernels run one block per split below 8192
-// splits and one thread per split above; S3's compact weights use the
-// range-pruned kernel (compact_pruned_kernel). STELAR_COMPACT_KERNEL=
+// splits and one thread per split above; S2's and S3's compact weights use
+// the range-pruned kernel (compact_pruned_kernel). STELAR_COMPACT_KERNEL=
 // block|thread|pruned forces one of them (benchmarks); all give the same
 // weights.
-// kernel_override: the weight bench's choice for one scoring pass, if any.
+// kernel_override: the weight bench's choice for one scoring pass, if any, or
+// "unpruned" (block or thread by size) when pruned tiles do not fit.
 thread_local const char *kernel_override = nullptr;
 std::string requested_kernel() {
     if (kernel_override)
@@ -149,7 +154,8 @@ bool compact_by_block(size_t count) {
 enum class CompactKernel { thread, block, pruned };
 CompactKernel compact_kernel(size_t count, const Config &cfg) {
     const std::string kernel = requested_kernel();
-    if (kernel == "pruned" || (kernel != "block" && kernel != "thread" && cfg.mode == 3))
+    if (kernel == "pruned" || (kernel != "block" && kernel != "thread" && kernel != "unpruned" &&
+                               (cfg.mode == 2 || cfg.mode == 3)))
         return CompactKernel::pruned;
     return compact_by_block(count) ? CompactKernel::block : CompactKernel::thread;
 }
@@ -937,7 +943,9 @@ std::vector<SideRanges> candidate_ranges(const PackedCompact &p, const std::vect
 std::vector<PruneClass> sort_parts(PackedCompact &p, const std::vector<uint32_t> &rank,
                                    int threads, std::vector<SideRanges> &sorted) {
     const size_t n = p.parts.size();
-    if (n >= UINT32_MAX)
+    // The kernel strides 32-bit partition indexes by a warp, so it keeps a
+    // warp of headroom below 2^32.
+    if (n > UINT32_MAX - 32)
         throw CudaMemoryError("range-pruned compact I2 batch exceeds 32-bit partition indices");
     std::vector<SideRanges> ranges(n);
     parallel_chunks(n, threads, [&](size_t i) { ranges[i] = bip_ranges(p, p.parts[i].bip, rank); });
@@ -1881,11 +1889,32 @@ std::vector<Score> indexed_cuda_weights(const CandidateSpace &space, const Obser
             log(cfg, std::string("CUDA compact I2 does not fit in one piece; scoring it in tiles: ") +
                          e.what());
         }
+        const bool pruned = compact_kernel(ids.size(), cfg) == CompactKernel::pruned;
         try {
             return tiled_compact_i2_weights(space, obs, ids, cfg);
         } catch (const CudaMemoryError &e) {
-            log(cfg, std::string("CUDA compact I2 tiles do not fit; using exact indexed CUDA path: ") +
-                         e.what());
+            log(cfg, std::string(pruned ? "CUDA range-pruned compact I2 tiles do not fit; "
+                                          "scoring the tiles without pruning: "
+                                        : "CUDA compact I2 tiles do not fit; "
+                                          "using exact indexed CUDA path: ") + e.what());
+        }
+        // Pruning only skips pairs that contribute zero, so the unpruned
+        // kernels give the same weights with less memory per partition.
+        if (pruned) {
+            const char *previous = kernel_override;
+            kernel_override = "unpruned";
+            try {
+                auto weights = tiled_compact_i2_weights(space, obs, ids, cfg);
+                kernel_override = previous;
+                return weights;
+            } catch (const CudaMemoryError &e) {
+                kernel_override = previous;
+                log(cfg, std::string("CUDA compact I2 tiles do not fit; using exact indexed CUDA path: ") +
+                             e.what());
+            } catch (...) {
+                kernel_override = previous;
+                throw;
+            }
         }
     }
     Score bound = maximum_two_score(obs, space.taxa);

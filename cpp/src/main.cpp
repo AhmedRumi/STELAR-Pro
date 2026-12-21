@@ -893,7 +893,7 @@ int execute(Config cfg) {
         parsed = CompactGenes{};
         streamed = false;
     } else if (!streamed)
-        genes = read_trees(preprocessing, reg);
+        genes = read_trees_parallel(preprocessing, reg, cfg.threads);
     filter_taxa(genes, reg, cfg);
     polytomy = false;
     for (auto &t : genes)

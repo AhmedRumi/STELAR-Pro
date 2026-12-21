@@ -623,6 +623,45 @@ void check_streamed_parse() {
         for (size_t r = 0; r < expected.size(); ++r)
             assert(newick(expected[r], held_registry) == newick(streamed[r], parsed_registry));
     }
+    // read_trees_parallel gives read_trees' trees, node for node, and its
+    // species identifiers, also with polytomies, quoted names, comments and
+    // an unterminated last tree.
+    auto same_trees = [](const std::vector<Tree> &a, const std::vector<Tree> &b) {
+        if (a.size() != b.size())
+            return false;
+        for (size_t t = 0; t < a.size(); ++t) {
+            const Tree &x = a[t], &y = b[t];
+            if (x.root != y.root || x.leaves != y.leaves || x.nodes.size() != y.nodes.size() ||
+                x.scoped != y.scoped || x.missing != y.missing)
+                return false;
+            for (size_t i = 0; i < x.nodes.size(); ++i) {
+                const Node &u = x.nodes[i], &v = y.nodes[i];
+                if (u.parent != v.parent || u.child != v.child || u.next != v.next ||
+                    u.taxon != v.taxon || u.lo != v.lo || u.hi != v.hi || u.event != v.event)
+                    return false;
+            }
+        }
+        return true;
+    };
+    for (const std::string &content :
+         {text, text + "((t1,t2,t3),t4);\n('t 5',[c;]t2,(t9,t1)D);\n((t7,t3),t8)"}) {
+        write(content);
+        Registry serial_registry;
+        const std::vector<Tree> serial = read_trees(path.string(), serial_registry);
+        for (int threads : {1, 3, 8, 64}) {
+            Registry registry;
+            const std::vector<Tree> trees = read_trees_parallel(path.string(), registry, threads);
+            assert(registry.names == serial_registry.names && same_trees(trees, serial));
+        }
+    }
+    write("");
+    try {
+        Registry fresh;
+        read_trees_parallel(path.string(), fresh, 4);
+        assert(false);
+    } catch (const std::invalid_argument &error) {
+        assert(std::string(error.what()) == "Empty gene tree file");
+    }
     // A polytomy anywhere: no compact form, nothing kept.
     write(text + "((t1,t2,t3),t4);\n");
     Registry other;
@@ -644,6 +683,20 @@ void check_streamed_parse() {
         return std::string("no error");
     };
     assert(error_of(1) != "no error" && error_of(4) == error_of(1) && error_of(2) == error_of(1));
+    auto read_error = [&](int threads) {
+        try {
+            Registry fresh;
+            if (threads)
+                read_trees_parallel(path.string(), fresh, threads);
+            else
+                read_trees(path.string(), fresh);
+        } catch (const std::exception &error) {
+            return std::string(error.what());
+        }
+        return std::string("no error");
+    };
+    assert(read_error(0) == error_of(1) && read_error(4) == read_error(0) &&
+           read_error(1) == read_error(0));
     std::filesystem::remove(path);
 }
 

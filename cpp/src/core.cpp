@@ -401,6 +401,89 @@ void read_trees_each(const std::string &path, Registry &r, const std::function<b
     if (!count)
         throw std::invalid_argument("Empty gene tree file");
 }
+// Each tree of a window is parsed into a registry of its own (local
+// identifiers in order of first appearance in the tree), and its names are
+// looked up in the shared registry as it stood before the window. The names
+// not there yet are then added in tree order and, within a tree, in local
+// order: exactly the order in which parsing the trees one after another adds
+// them, so every species identifier is the serial one. A parse uses a name
+// only for its leaf's taxon, which is then mapped to the shared identifier,
+// so each tree equals its serial parse node for node.
+void read_trees_each_parallel(const std::string &path, Registry &registry, int threads,
+                              const std::function<bool(Tree &&)> &each) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f)
+        throw std::runtime_error("Cannot open tree file: " + path);
+    TreeTexts texts(f);
+    // At most `threads` trees (64) and about 1 GiB of text are held at once.
+    const size_t window = size_t(std::max(1, std::min(threads, 64)));
+    constexpr size_t window_bytes = size_t(1) << 30;
+    size_t count = 0;
+    bool more = true;
+    while (more) {
+        std::vector<std::string> batch;
+        size_t bytes = 0;
+        while (batch.size() < window && bytes < window_bytes) {
+            std::string text;
+            if (!texts.next(text)) {
+                more = false;
+                if (text.find_first_not_of(" \r\n\t") != std::string::npos)
+                    batch.push_back(std::move(text));
+                break;
+            }
+            bytes += text.size();
+            batch.push_back(std::move(text));
+        }
+        count += batch.size();
+        std::vector<Tree> trees(batch.size());
+        std::vector<std::vector<std::string>> names(batch.size());
+        std::vector<std::vector<Id>> global(batch.size());
+        // A tree that fails to parse fails when its turn comes, after the
+        // trees before it, as when they are parsed one after another.
+        std::vector<std::exception_ptr> failed(batch.size());
+        parallel_for(batch.size(), threads, [&](size_t i) {
+            try {
+                Registry local;
+                trees[i] = parse_newick(batch[i], local, true, true);
+                names[i] = std::move(local.names);
+            } catch (...) {
+                failed[i] = std::current_exception();
+            }
+            std::string().swap(batch[i]);
+            global[i].resize(names[i].size());
+            for (size_t k = 0; k < names[i].size(); ++k)
+                global[i][k] = registry.find(names[i][k]);
+        });
+        for (size_t i = 0; i < trees.size(); ++i) {
+            if (failed[i])
+                std::rethrow_exception(failed[i]);
+            for (size_t k = 0; k < names[i].size(); ++k)
+                if (global[i][k] == none)
+                    global[i][k] = registry.add(names[i][k]);
+            std::vector<std::string>().swap(names[i]);
+            Tree &tree = trees[i];
+            for (Node &node : tree.nodes)
+                if (node.child == none && node.taxon != none)
+                    node.taxon = global[i][node.taxon];
+            for (Id &leaf : tree.leaves)
+                leaf = global[i][leaf];
+            const bool go_on = each(std::move(tree));
+            tree = Tree{};
+            if (!go_on)
+                return;
+        }
+    }
+    if (!count)
+        throw std::invalid_argument("Empty gene tree file");
+}
+std::vector<Tree> read_trees_parallel(const std::string &path, Registry &r, int threads) {
+    std::vector<Tree> out;
+    read_trees_each_parallel(path, r, threads, [&](Tree &&tree) {
+        out.push_back(std::move(tree));
+        return true;
+    });
+    return out;
+}
 std::string newick(const Tree &t, const Registry &r, bool tags) {
     if (t.root == none)
         return ";";
@@ -874,6 +957,24 @@ void CandidateSpace::add_split(Id p, Id a, Id b) {
     splits.push_back({p, a, b});
     offsets.clear();
     transitions.clear();
+}
+bool CandidateSpace::has_split(Id p, Id a, Id b) const {
+    return !sets.count(a) || !sets.count(b) || sets.count(a) + sets.count(b) != sets.count(p) ||
+           has_split_sides(a, b);
+}
+bool CandidateSpace::has_split_sides(Id a, Id b) const {
+    if (sets.frozen())
+        throw std::logic_error("Split lookup table was released by freeze");
+    if (split_keys.empty())
+        return false;
+    if (a > b)
+        std::swap(a, b);
+    const uint64_t key = (uint64_t(a) << 32) | b;
+    for (size_t q = mix(key) & (split_keys.size() - 1); split_keys[q] != ~0ULL;
+         q = (q + 1) & (split_keys.size() - 1))
+        if (split_keys[q] == key)
+            return true;
+    return false;
 }
 void CandidateSpace::add_tree(const Tree &t, bool original) {
     if (sets.indexed()) {

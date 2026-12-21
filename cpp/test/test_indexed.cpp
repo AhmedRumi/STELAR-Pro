@@ -1,5 +1,6 @@
 #include "stelar/core.hpp"
 #include "stelar/compact_tiles.hpp"
+#include <cmath>
 #include <cstdlib>
 #include <algorithm>
 #include <functional>
@@ -944,6 +945,55 @@ void pruned_weights(bool gpu) {
               << " splits, " << observations.partitions.size()
               << " partitions), pruned/thread/block kernels, one piece and tiles, " << runs
               << " runs PASS\n";
+    // Pruned tiles carry 16 more bytes per partition and candidate and a class
+    // table, so just below the smallest tile limit that fits them, unpruned
+    // tiles still fit. Bisect that limit (in bytes), then score just below it:
+    // the weights must be the oracle's, from unpruned tiles.
+    cfg.quiet = false;
+    cfg.verbosity = 1;
+    cfg.mode = 2;
+    auto score = [&](double bytes, std::string &text) {
+        std::ostringstream limit;
+        limit.precision(17);
+        limit << bytes / double(1 << 20);
+        setenv("STELAR_COMPACT_LIMIT_MB", limit.str().c_str(), 1);
+        std::ostringstream captured;
+        auto *previous = std::cerr.rdbuf(captured.rdbuf());
+        std::vector<Score> actual;
+        try {
+            actual = cuda_weights(space, observations, all, cfg);
+        } catch (...) {
+            std::cerr.rdbuf(previous);
+            unsetenv("STELAR_COMPACT_LIMIT_MB");
+            throw;
+        }
+        std::cerr.rdbuf(previous);
+        unsetenv("STELAR_COMPACT_LIMIT_MB");
+        text = captured.str();
+        for (size_t i = 0; i < all.size(); ++i)
+            ensure(actual[i] == expected[i], "pruned-tile fallback weight mismatch, limit " +
+                                                 std::to_string(bytes) + " bytes, split " +
+                                                 std::to_string(i));
+    };
+    const std::string refused = "range-pruned compact I2 tiles do not fit";
+    std::string text;
+    double fits = 0.05 * (1 << 20), refuses = 0;
+    score(fits, text);
+    ensure(text.find(" partition batch(es)") != text.npos && text.find(refused) == text.npos,
+           "pruned tiles must fit at 0.05 MiB:\n" + text);
+    while (fits - refuses > 1) {
+        const double middle = std::floor((fits + refuses) / 2);
+        score(middle, text);
+        (text.find(refused) == text.npos ? fits : refuses) = middle;
+    }
+    score(refuses, text);
+    ensure(text.find(refused) != text.npos &&
+               text.find("scoring the tiles without pruning") != text.npos &&
+               text.find("using exact indexed CUDA path") == text.npos,
+           "just below the pruned tiles' smallest limit (" + std::to_string(fits) +
+               " bytes), unpruned tiles must fit:\n" + text);
+    std::cout << "I2 compact CUDA weights when pruned tiles do not fit (limit " << refuses
+              << " bytes): unpruned tiles PASS\n";
 }
 int main(int argc, char **argv) {
     try {

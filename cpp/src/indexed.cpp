@@ -204,7 +204,9 @@ struct TreeBags {
     std::vector<std::unique_ptr<Bag>> live;
     std::shared_ptr<const IndexedTree> index;
     explicit TreeBags(const Tree &tree)
-        : live(tree.nodes.size()), index(std::make_shared<IndexedTree>(tree.leaves)) {
+        : TreeBags(tree, std::make_shared<IndexedTree>(tree.leaves)) {}
+    TreeBags(const Tree &tree, std::shared_ptr<const IndexedTree> shared)
+        : live(tree.nodes.size()), index(std::move(shared)) {
         for (Id taxon : tree.leaves)
             totals.add(taxon, 1);
     }
@@ -221,6 +223,44 @@ struct TreeBags {
         return result;
     }
 };
+// The memory for one window of prepared trees beyond one tree per worker: a
+// sixteenth of the free memory, or 256 MiB where that cannot be read.
+size_t window_budget() {
+    const size_t available = available_memory_bytes();
+    return available ? available / 16 : size_t(256) << 20;
+}
+// The fingerprint of each node's species set, by node. Where every leaf is a
+// different species, a node's set is the disjoint union of its children's,
+// so their fingerprints add up (counts and sums add, xors combine). Repeated
+// species go through the occurrence bags, which count each species once.
+std::vector<SetFingerprint> node_fingerprints(const Tree &tree,
+                                              const std::shared_ptr<const IndexedTree> &index) {
+    std::vector<SetFingerprint> hashes(tree.nodes.size());
+    if (index->taxa.size() == tree.leaves.size()) {
+        for (Id id : tree.postorder()) {
+            const Node &node = tree.nodes[id];
+            SetFingerprint &hash = hashes[id];
+            if (node.child == none)
+                add_taxon(hash, node.taxon);
+            for (Id child = node.child; child != none; child = tree.nodes[child].next) {
+                const SetFingerprint &part = hashes[child];
+                hash.count += part.count;
+                for (size_t seed = 0; seed < 2; ++seed) {
+                    hash.sums[seed] += part.sums[seed];
+                    hash.xors[seed] ^= part.xors[seed];
+                }
+            }
+        }
+        return hashes;
+    }
+    TreeBags bags(tree, index);
+    for (Id id : tree.postorder()) {
+        auto bag = bags.merge(tree, id, tree.children(id));
+        hashes[id] = bag->hash;
+        bags.live[id] = std::move(bag);
+    }
+    return hashes;
+}
 } // namespace
 
 IndexedTree::IndexedTree(std::vector<Id> ordering) : leaves(std::move(ordering)) {
@@ -364,6 +404,25 @@ Id SetPool::find_range(const IndexedTree &tree, uint32_t lo, uint32_t hi,
     }
     return none;
 }
+Id SetPool::only_with(const SetFingerprint &hash) const {
+    if (frozen_)
+        throw std::logic_error("Set lookup table was released by freeze");
+    if (!indexed())
+        throw std::invalid_argument("Fingerprint lookup needs intersection I2");
+    if (slots.empty())
+        return none;
+    // Equal fingerprints share a home slot, and nothing is ever removed, so
+    // every set with this fingerprint lies before the next empty slot.
+    Id found = none;
+    for (size_t slot = bucket_hash(hash) & (slots.size() - 1); slots[slot] != none;
+         slot = (slot + 1) & (slots.size() - 1))
+        if (equal_hash(fingerprints[slots[slot]], hash)) {
+            if (found != none)
+                return none;
+            found = slots[slot];
+        }
+    return found;
+}
 Id SetPool::intern_ranges(const std::shared_ptr<const IndexedTree> &tree,
                           const std::vector<RangeSpan> &spans, bool complement,
                           const SetFingerprint &hash) {
@@ -493,6 +552,7 @@ void indexed_add_trees(CandidateSpace &space, const std::vector<Tree> &trees, bo
     struct PreparedChild {
         uint32_t lo, hi;
         SetFingerprint hash;
+        Id entry = none; // a child entry's own node entry in its tree, if it has one
     };
     struct PreparedNode {
         PreparedChild parent;
@@ -504,60 +564,162 @@ void indexed_add_trees(CandidateSpace &space, const std::vector<Tree> &trees, bo
         std::shared_ptr<const IndexedTree> index;
         std::vector<PreparedNode> nodes;
         std::vector<PreparedChild> children;
+        // The set of each node and child entry in the pool as it stood
+        // before this window, or none where it was not there yet.
+        std::vector<Id> node_sets, child_sets;
+        // What is left for the serial pass: for a node, 1 when its own entry
+        // needs it and 2 when its split may be new; for a child entry, 1.
+        std::vector<uint8_t> node_pending, child_pending;
     };
     auto prepare = [&](const Tree &tree) {
         PreparedTree result;
-        TreeBags bags(tree);
-        result.index = bags.index;
+        result.index = std::make_shared<IndexedTree>(tree.leaves);
+        const auto hashes = node_fingerprints(tree, result.index);
+        std::vector<Id> entry_of(tree.nodes.size(), none);
         for (Id id : tree.postorder()) {
             const auto &node = tree.nodes[id];
-            auto children = tree.children(id);
-            std::vector<SetFingerprint> hashes;
-            hashes.reserve(children.size());
-            for (Id child : children)
-                hashes.push_back(bags.live[child]->hash);
-            auto bag = bags.merge(tree, id, children);
-            if (children.empty() || !original || node.event == SPECIATION) {
-                PreparedNode entry{{node.lo, node.hi, bag->hash}, result.children.size(), 0,
+            if (node.child == none || !original || node.event == SPECIATION) {
+                size_t degree = 0;
+                for (Id child = node.child; child != none; child = tree.nodes[child].next)
+                    ++degree;
+                PreparedNode entry{{node.lo, node.hi, hashes[id]}, result.children.size(), 0,
                                    id != tree.root || tree.leaves.size() < space.taxa,
-                                   children.size() == 2};
-                if (entry.split || children.size() > 2)
-                    for (size_t at = 0; at < children.size(); ++at) {
-                        const auto &child = tree.nodes[children[at]];
+                                   degree == 2};
+                if (entry.split || degree > 2)
+                    for (Id at = node.child; at != none; at = tree.nodes[at].next) {
+                        const auto &child = tree.nodes[at];
                         if (entry.split || (child.child != none && child.event != SPECIATION)) {
-                            result.children.push_back({child.lo, child.hi, hashes[at]});
+                            result.children.push_back({child.lo, child.hi, hashes[at], entry_of[at]});
                             ++entry.children;
                         }
                     }
+                entry_of[id] = static_cast<Id>(result.nodes.size());
                 result.nodes.push_back(entry);
             }
-            bags.live[id] = std::move(bag);
         }
         return result;
     };
-    const size_t window = size_t(std::max(1, std::min(threads, 64)));
-    for (size_t first = begin; first < end; first += window) {
-        const size_t count = std::min(window, end - first);
+    // Looks every set up in the pool, which no one changes while the window
+    // is prepared. intern_range returns a set that is already there without
+    // changing the pool, so only the misses need the serial pass below, and
+    // they are interned in tree order: every identifier is the serial one.
+    // An entry whose set is there and needs no eligibility mark, and a split
+    // that add_split would leave as it is, change nothing when they come again
+    // (eligibility and splits are only ever added), so the serial pass skips
+    // them.
+    // A node's entries come after its children's (postorder), and a child
+    // entry has the set of the child's own entry. A binary node whose sides
+    // already form a split has their union as its set, which is then in the
+    // pool: when one set alone has its fingerprint, that is the set, with no
+    // member comparison (one per member, at every depth).
+    auto resolve = [&](PreparedTree &tree) {
+        const SetPool &pool = space.sets;
+        auto settled = [&](Id set, const PreparedChild &source, bool candidate) {
+            return set != none && (!candidate || set == space.root || !source.hash.count ||
+                                   (set < space.eligible.size() && space.eligible[set]));
+        };
+        tree.child_sets.resize(tree.children.size());
+        tree.child_pending.resize(tree.children.size());
+        tree.node_sets.resize(tree.nodes.size());
+        tree.node_pending.resize(tree.nodes.size());
+        for (size_t k = 0; k < tree.nodes.size(); ++k) {
+            const PreparedNode &node = tree.nodes[k];
+            for (size_t at = node.offset; at < node.offset + node.children; ++at) {
+                const PreparedChild &c = tree.children[at];
+                tree.child_sets[at] = c.entry != none ? tree.node_sets[c.entry]
+                                                      : pool.find_range(*tree.index, c.lo, c.hi, c.hash);
+                tree.child_pending[at] = !settled(tree.child_sets[at], c, true);
+            }
+            const Id left = node.split ? tree.child_sets[node.offset] : none,
+                     right = node.split ? tree.child_sets[node.offset + 1] : none;
+            Id set = left != none && right != none && space.has_split_sides(left, right)
+                         ? pool.only_with(node.parent.hash) : none;
+            if (set == none)
+                set = pool.find_range(*tree.index, node.parent.lo, node.parent.hi, node.parent.hash);
+            tree.node_sets[k] = set;
+            uint8_t pending = !settled(set, node.parent, node.candidate);
+            if (node.split && (set == none || left == none || right == none ||
+                               !space.has_split(set, left, right)))
+                pending |= 2;
+            tree.node_pending[k] = pending;
+        }
+    };
+    // Four trees per worker (at most 64), started largest first, so that few
+    // workers wait for the window's last tree. Beyond one tree per worker, a
+    // window stays within a sixteenth of the free memory (its descriptors,
+    // lookups and indexes take about 150 bytes per node).
+    const size_t workers = size_t(std::clamp(threads, 1, 64)),
+                 widest = std::min<size_t>(4 * workers, 64),
+                 window_bytes = window_budget();
+    std::vector<size_t> largest_first;
+    std::vector<Id> final_sets;
+    for (size_t first = begin, count = 0; first < end; first += count) {
+        size_t bytes = 0;
+        for (count = 0; first + count < end && count < widest; ++count) {
+            bytes += 160 * trees[first + count].nodes.size();
+            if (count >= workers && bytes > window_bytes)
+                break;
+        }
         std::vector<PreparedTree> prepared(count);
-        parallel_for(count, threads, [&](size_t i) { prepared[i] = prepare(trees[first + i]); });
+        largest_first.resize(count);
+        std::iota(largest_first.begin(), largest_first.end(), size_t(0));
+        std::stable_sort(largest_first.begin(), largest_first.end(), [&](size_t x, size_t y) {
+            return trees[first + x].nodes.size() > trees[first + y].nodes.size();
+        });
+        parallel_for(count, threads, [&](size_t k) {
+            const size_t i = largest_first[k];
+            prepared[i] = prepare(trees[first + i]);
+            resolve(prepared[i]);
+        });
         for (auto &tree : prepared) {
-            auto add = [&](const PreparedChild &source, bool candidate = true) {
-                Id set = space.sets.intern_range(tree.index, source.lo, source.hi, false,
-                                                source.hash);
+            auto add = [&](const PreparedChild &source, Id known, bool candidate = true) {
+                Id set = known != none ? known
+                                       : space.sets.intern_range(tree.index, source.lo, source.hi,
+                                                                 false, source.hash);
                 space.eligible.resize(space.sets.records.size(), false);
                 if (candidate && set != space.root && source.hash.count)
                     space.eligible[set] = true;
                 return set;
             };
-            for (const auto &node : tree.nodes) {
-                Id parent = add(node.parent, node.candidate);
+            // The sets this pass gives each node entry. A set missing before the
+            // window may have come in since: a child entry takes its node
+            // entry's set, and a binary node whose sides now form a split takes
+            // the only set with its fingerprint, as in resolve.
+            final_sets.resize(tree.nodes.size());
+            // Serial insertion sizes the flags to the pool at every entry; the
+            // sets interned below do so too.
+            if (!tree.nodes.empty())
+                space.eligible.resize(space.sets.records.size(), false);
+            auto child = [&](size_t at) {
+                const PreparedChild &source = tree.children[at];
+                if (!tree.child_pending[at])
+                    return tree.child_sets[at];
+                return add(source, tree.child_sets[at] != none || source.entry == none
+                                       ? tree.child_sets[at] : final_sets[source.entry]);
+            };
+            auto side = [&](size_t at) {
+                const Id entry = tree.children[at].entry;
+                return entry != none ? final_sets[entry] : tree.child_sets[at];
+            };
+            for (size_t k = 0; k < tree.nodes.size(); ++k) {
+                const auto &node = tree.nodes[k];
+                const uint8_t pending = tree.node_pending[k];
+                Id known = tree.node_sets[k];
+                if (pending & 1 && known == none && node.split) {
+                    const Id left = side(node.offset), right = side(node.offset + 1);
+                    if (left != none && right != none && space.has_split_sides(left, right))
+                        known = space.sets.only_with(node.parent.hash);
+                }
+                Id parent = pending & 1 ? add(node.parent, known, node.candidate) : known;
+                final_sets[k] = parent;
                 if (node.split) {
-                    Id left = add(tree.children[node.offset]);
-                    Id right = add(tree.children[node.offset + 1]);
-                    space.add_split(parent, left, right);
+                    Id left = child(node.offset);
+                    Id right = child(node.offset + 1);
+                    if (pending & 2)
+                        space.add_split(parent, left, right);
                 } else
-                    for (uint32_t child = 0; child < node.children; ++child)
-                        add(tree.children[node.offset + child]);
+                    for (uint32_t at = 0; at < node.children; ++at)
+                        child(node.offset + at);
             }
             // Candidate ranges keep only sources that supplied a novel clade;
             // the node descriptors and all redundant source indexes die here.
@@ -658,7 +820,7 @@ Observations build_indexed_observations(const GeneTrees &trees, int threads) {
     // bytes per node, stays within a sixteenth of the free memory.
     const size_t workers = size_t(std::clamp(threads, 1, 64)),
                  widest = std::min<size_t>(4 * workers, 64),
-                 window_bytes = std::max(size_t(256) << 20, available_memory_bytes() / 16);
+                 window_bytes = window_budget();
     std::vector<size_t> largest_first;
     for (size_t begin = 0, count = 0; begin < trees.size(); begin += count) {
         size_t bytes = 0;

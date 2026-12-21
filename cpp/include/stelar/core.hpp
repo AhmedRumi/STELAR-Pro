@@ -147,6 +147,11 @@ class TreeTexts {
 // returns false.
 void read_trees_each(const std::string &, Registry &, const std::function<bool(Tree &&)> &each,
                      bool register_names = true, bool strip_copy_suffix = true);
+// read_trees_each with windows of trees parsed in parallel: the same trees, in
+// the same order, and the same species identifiers.
+void read_trees_each_parallel(const std::string &, Registry &, int threads,
+                              const std::function<bool(Tree &&)> &each);
+std::vector<Tree> read_trees_parallel(const std::string &, Registry &, int threads);
 std::string newick(const Tree &, const Registry &, bool event_tags = false);
 Tree restrict_tree(const Tree &, const std::vector<int> &);
 std::vector<Tree> restrict_genes(const std::vector<Tree> &, const std::vector<Id> &, size_t,
@@ -248,6 +253,9 @@ class SetPool {
     // The interned set equal to a range of a source tree, or none. Read-only,
     // so lookups may run concurrently while nothing is interned.
     Id find_range(const IndexedTree &, uint32_t, uint32_t, const SetFingerprint &) const;
+    // The set with this fingerprint when it is the only one in the pool that
+    // has it, else none (no such set, or several to tell apart by members).
+    Id only_with(const SetFingerprint &) const;
     Id find_difference(Id parent, Id child) const;
     std::vector<Id> member_ids(Id) const;
     // Calls visit(taxon) once for each species of the set without allocating.
@@ -327,6 +335,13 @@ struct CandidateSpace {
     std::vector<Id> transitions;
     Id add_cluster(const Bits &, bool candidate = true);
     void add_split(Id, Id, Id);
+    // True when add_split(parent, left, right) would change nothing: the
+    // sides do not divide the parent, or the split is already there.
+    bool has_split(Id parent, Id left, Id right) const;
+    // True when a split of these two sides is there. Every split is added
+    // with the union of its sides as its parent (tree nodes, and cross-tree
+    // splits after all trees), so that union is then in the pool.
+    bool has_split_sides(Id left, Id right) const;
     void add_tree(const Tree &, bool original = false);
     void add_trees(const std::vector<Tree> &, bool original, int threads = 1,
                    size_t begin = 0, size_t end = std::numeric_limits<size_t>::max());
