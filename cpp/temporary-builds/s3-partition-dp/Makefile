@@ -10,7 +10,7 @@ CORE := $(CPP)/build/core.o $(CPP)/build/indexed.o $(CPP)/build/s4.o
 all: gpu
 build bin:
 	mkdir -p $@
-build/s6.cpp: generate_overlay.py partition_dp.inc $(CPP)/src/s6.cpp | build
+build/s6.cpp: generate_overlay.py partition_dp.inc partition_groups.inc $(CPP)/src/s6.cpp | build
 	python3 generate_overlay.py $@
 build/s6.o: build/s6.cpp $(CPP)/include/stelar/core.hpp $(CPP)/include/stelar/compact.hpp $(CPP)/include/stelar/sparse_placement.hpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@

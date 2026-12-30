@@ -17,15 +17,16 @@ CPU/CUDA accumulation and bounded fallbacks from production. CUDA keeps its
 existing aggregate path below 64 backbone species to avoid sparse setup cost.
 The usual `--cpu`/`--gpu` selection applies; no placement-specific flag exists.
 
-The same update also inherits bounded parallel C++ preprocessing, now with up
-to 32 workers, the shared 256 MiB estimated work budget and a maximum
-of 32 buffered families. The accepted rooted-NNI-move limit per full guide
+That update inherited bounded parallel C++ preprocessing with up to 32 workers
+and at most 32 buffered families. The old fixed 256 MiB estimate budget has
+since been replaced by production's available-memory admission policy.
+The accepted rooted-NNI-move limit per full guide
 is now `20+floor(sqrt(n)*log2(n))`,
 with up to 16 CPU NNI workers. GPU placement has no fixed 512 MiB cap by
 default; its budget is free VRAM less a 2% safety margin. These changes
 are shared production code, not alternative-only changes. Preprocessing retains
 the original resolver/rooting/tagging outputs and ordered random tie sequence.
-See the production README for the fixed family-work memory budget and fallback
+See the production README for the current family-work memory policy and fallback
 behavior for custom external root/tag backends.
 
 `--intersection I1|I2` is available; **I2 is the default**. The selection is
@@ -62,11 +63,34 @@ All CLI options come from the unchanged main object, including the at-most-100
 species s3-to-s2 fallback. Flags which production s3 does not apply to its
 backbone candidate recipe are likewise not applied to the new partition recipe.
 
+## December 30 optimization transfer
+
+The generated overlay inherits the current production parallel parser and
+observation preparation, compact gene/colour indexes, dense CUDA placement,
+incremental NNI refresh, adaptive memory budgets and tiled/range-pruned CUDA
+weights. Production sources remain unchanged.
+
+`partition_groups.inc` additionally transfers disjoint-group processing to the
+DP alternative: a single leaf sweep per original gene and raw DISCO component
+constructs the induced local topologies. Consecutive-leaf LCAs retain their
+speciation/duplication event bits and duplicate leaf occurrences. Local inputs
+are packed shape/event/species streams, not forests of node graphs. Original
+duplication-scope intervals still supply missing taxa; no DISCO recomputation
+or inferred scoring evidence is introduced.
+
+Small independent group DPs prepare observations and candidates on CPU workers
+in memory-admitted waves. Each uses one inner worker, avoiding nested executor
+contention. Groups of at least 64 species retain the normal cooperative inner
+workers and optional CUDA similarity, with a single device owner. Cross-tree
+CUDA, weight calls and attachment commit in original edge order. No RNG order
+or tie rule changes. One/two-species groups remain direct.
+
 ## Memory and parallelism
 
-The compact raw DISCO pool is reused across groups/rounds. Groups are processed
-in backbone-edge order with only one restricted forest/DP workspace alive at a
-time. Restricted scoring trees are released after observation extraction;
+The compact raw DISCO pool is reused across groups/rounds. Compact local inputs
+coexist for a round and are released as their groups are consumed. CPU preparation
+uses bounded waves of independent small-group workspaces; GPU scoring and
+attachment remain in backbone-edge order. Restricted scoring trees are released after observation extraction;
 completed proposal trees are extracted in bounded batches and released before
 weights. Original full-gene observations are shared across placements/NNI and
 final DP. Global group matrices are no longer allocated. The final inferred
@@ -74,9 +98,10 @@ local node arrays are appended into the compact greedy tree and their temporary
 representation is released after attachment.
 
 Local restriction, observation preparation and completion use bounded workers;
-similarity/weights and batched placements use the existing CPU/CUDA
-backends. Serial outer groups avoid nested executor contention, simultaneous
-local GPU allocations and nondeterministic candidate/attachment order.
+similarity/weights and batched placements use the existing CPU/CUDA backends.
+No global-sized map is rebuilt for each local group. The cached placement
+forest is reused for original-gene distribution when available. A nonbinary
+input retains the exact legacy restriction fallback.
 
 ## Build and validation
 

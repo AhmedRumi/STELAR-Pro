@@ -1,4 +1,4 @@
-// Generated temporary overlay of s6.cpp SHA256 38affeb6f5591e90b943590101b13a63e5123d900cb3f0aa668d24db9c706ddc
+// Generated temporary overlay of s6.cpp SHA256 dc08e32baf3a29258bf50a5c1a97a5168600289d6ea5b5109625e0e49c660dd8
 #include "stelar/core.hpp"
 #include "stelar/sparse_placement.hpp"
 #include "stelar/dense_placement.hpp"
@@ -10,6 +10,8 @@
 #include <array>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <sstream>
@@ -42,6 +44,8 @@ struct GreedyNode {
 struct GreedyTree {
     std::vector<GreedyNode> nodes;
     std::vector<Id> leaves, postorder, preorder;
+    // Position of each node in postorder and preorder, as of the last refresh.
+    std::vector<uint32_t> post_at, pre_at;
     Id root = none;
 
     explicit GreedyTree(size_t n) {
@@ -86,6 +90,52 @@ struct GreedyTree {
                 leaves.push_back(node.taxon);
                 node.hi = static_cast<uint32_t>(leaves.size());
                 postorder.push_back(entry.first);
+            } else {
+                stack.emplace_back(entry.first, true);
+                stack.emplace_back(node.right, false);
+                stack.emplace_back(node.left, false);
+            }
+        }
+        post_at.assign(nodes.size(), UINT32_MAX);
+        pre_at.assign(nodes.size(), UINT32_MAX);
+        for (size_t i = 0; i < postorder.size(); ++i)
+            post_at[postorder[i]] = static_cast<uint32_t>(i);
+        for (size_t i = 0; i < preorder.size(); ++i)
+            pre_at[preorder[i]] = static_cast<uint32_t>(i);
+    }
+
+    // First postorder position of the subtree of `top` (a binary subtree with
+    // L leaves has 2L - 1 nodes and ends at `top`).
+    size_t post_begin(Id top) const {
+        return post_at[top] + 1 - (2 * size_t(nodes[top].hi - nodes[top].lo) - 1);
+    }
+
+    // Lays out the subtree of `top` again after its shape changed but not its
+    // species: the subtree keeps its leaf interval and its postorder and
+    // preorder ranges, so the result equals a full refresh() while nothing
+    // outside the subtree is touched.
+    void refresh_subtree(Id top) {
+        uint32_t leaf = nodes[top].lo;
+        size_t post = post_begin(top), pre = pre_at[top];
+        std::vector<std::pair<Id, bool>> stack{{top, false}};
+        while (!stack.empty()) {
+            auto entry = stack.back();
+            stack.pop_back();
+            GreedyNode &node = nodes[entry.first];
+            if (entry.second) {
+                node.hi = leaf;
+                post_at[entry.first] = static_cast<uint32_t>(post);
+                postorder[post++] = entry.first;
+                continue;
+            }
+            node.lo = leaf;
+            pre_at[entry.first] = static_cast<uint32_t>(pre);
+            preorder[pre++] = entry.first;
+            if (node.leaf()) {
+                leaves[leaf++] = node.taxon;
+                node.hi = leaf;
+                post_at[entry.first] = static_cast<uint32_t>(post);
+                postorder[post++] = entry.first;
             } else {
                 stack.emplace_back(entry.first, true);
                 stack.emplace_back(node.right, false);
@@ -306,7 +356,55 @@ struct ColourIndex {
         return (word & 0x7f) | ((word >> 1) & 0x3f80 & (0u - two));
     }
 
-    ColourIndex(const Observations &observed, size_t n, bool encode = false)
+    // Member visits of one child set, as visit_members makes them.
+    static uint64_t visit_estimate(const SetPool &sets, Id set) {
+        if (!sets.indexed())
+            return sets.records[set].words;
+        const IndexedRange &range = sets.range_records[set];
+        return !range.range_count && !range.complement ?
+                   range.hi - range.lo : sets.indexed_trees[range.tree]->taxa.size();
+    }
+    // Consecutive chunks of children for the workers, balanced by the member
+    // visits each child makes. Each chunk keeps four 4-byte and one 8-byte
+    // entry per species, so the chunk count is bounded to keep those arrays
+    // within a sixteenth of the free memory (at least 256 MiB).
+    static std::vector<size_t> chunk_bounds(const Observations &observed, size_t n,
+                                            int threads) {
+        const size_t children = observed.child_sets.size();
+        const size_t budget = std::max(size_t(256) << 20, available_memory_bytes() / 16);
+        const size_t chunks = std::max<size_t>(
+            1, std::min({size_t(std::max(threads, 1)), children,
+                         budget / (24 * std::max<size_t>(n, 1))}));
+        std::vector<size_t> bound{0};
+        if (chunks > 1) {
+            const size_t grain = std::max<size_t>(1, children / (16 * chunks)),
+                         blocks = (children + grain - 1) / grain;
+            std::vector<uint64_t> cost(blocks);
+            parallel_for(blocks, threads, [&](size_t b) {
+                uint64_t sum = 0;
+                for (size_t c = b * grain, end = std::min(children, c + grain); c < end; ++c)
+                    sum += visit_estimate(observed.sets, observed.child_sets[c]);
+                cost[b] = sum;
+            });
+            const uint64_t total = std::accumulate(cost.begin(), cost.end(), uint64_t(0));
+            uint64_t running = 0;
+            for (size_t b = 0; b < blocks; ++b) {
+                running += cost[b];
+                while (bound.size() < chunks && (unsigned __int128)running * chunks >=
+                                                   (unsigned __int128)total * bound.size())
+                    bound.push_back(std::min(children, (b + 1) * grain));
+            }
+        }
+        while (bound.size() <= chunks)
+            bound.push_back(children);
+        return bound;
+    }
+
+    // Workers build the species lists over consecutive chunks of children. A
+    // chunk's memberships of a species follow those of every earlier chunk, so
+    // each membership gets the list position and predecessor of a serial walk
+    // over all children, and the index is identical for any number of workers.
+    ColourIndex(const Observations &observed, size_t n, bool encode = false, int threads = 1)
         : taxa(n), offsets(n + 1, 0), encoded(encode) {
         if (observed.child_sets.size() >= none)
             throw std::runtime_error("S3 child membership index exceeds 32-bit identifiers");
@@ -316,8 +414,9 @@ struct ColourIndex {
         part_of_child.resize(observed.child_sets.size());
         auto visit_taxa = [&](Id set, const auto &visit) {
             if (observed.sets.indexed()) {
-                for (Id taxon : observed.sets.member_ids(set))
-                    visit(taxon);
+                // Each species of the set once, in any order: a species' list
+                // only depends on the order of the children.
+                observed.sets.visit_members(set, visit);
             } else {
                 // Keep I1's allocation-free word walk unchanged.
                 const uint64_t *words = observed.sets.data(set);
@@ -331,68 +430,117 @@ struct ColourIndex {
                 }
             }
         };
-        // Children are visited in increasing order, so each species' list is
-        // sorted. The encoded lengths need the previous child of each species.
-        std::vector<Id> last(encode ? n : 0);
-        std::vector<uint64_t> length(encode ? n : 0);
         for (Id p = 0; p < observed.partitions.size(); ++p) {
             const Observation &part = observed.partitions[p];
             if (part.offset != parts.back())
                 throw std::runtime_error("S3 observations must use packed child identifiers");
-            for (uint32_t c = 0; c < part.children; ++c) {
-                Id child = static_cast<Id>(part.offset + c);
-                part_of_child[child] = p;
-                Id set = observed.child_sets[child];
-                visit_taxa(set, [&](Id taxon) {
-                    if (taxon >= n)
-                        throw std::runtime_error("Invalid S3 observation species");
-                    if (encode) {
-                        const uint64_t k = offsets[taxon + 1];
-                        length[taxon] += varint_size(k % block ? child - last[taxon] : child);
-                        last[taxon] = child;
-                    }
-                    ++offsets[taxon + 1];
-                });
-            }
+            if (part.children > observed.child_sets.size() - part.offset)
+                throw std::runtime_error("S3 observation partition exceeds its child sets");
+            for (uint32_t c = 0; c < part.children; ++c)
+                part_of_child[part.offset + c] = p;
             parts.push_back(static_cast<Id>(part.offset + part.children));
             frequency.push_back(part.frequency);
         }
+        if (parts.back() != observed.child_sets.size())
+            throw std::runtime_error("S3 observations must use every child identifier");
+        // Children are visited in increasing order, so each species' list is
+        // sorted. Per chunk and species: the memberships (count), the last
+        // child (last), then the list position (at) and predecessor (before)
+        // a chunk starts from, and the encoded bytes (length), which become
+        // the chunk's first byte.
+        const std::vector<size_t> bound = chunk_bounds(observed, n, threads);
+        const size_t chunks = bound.size() - 1;
+        auto each_child = [&](size_t k, const auto &visit) {
+            for (size_t child = bound[k]; child < bound[k + 1]; ++child)
+                visit_taxa(observed.child_sets[child],
+                           [&](Id taxon) { visit(static_cast<Id>(child), taxon); });
+        };
+        std::vector<uint32_t> count(chunks * n, 0), at(chunks * n);
+        std::vector<Id> last(encode ? chunks * n : 0, none), before(encode ? chunks * n : 0);
+        parallel_for(chunks, threads, [&](size_t k) {
+            uint32_t *mine = count.data() + k * n;
+            Id *latest = encode ? last.data() + k * n : nullptr;
+            each_child(k, [&](Id child, Id taxon) {
+                if (taxon >= n)
+                    throw std::runtime_error("Invalid S3 observation species");
+                ++mine[taxon];
+                if (encode)
+                    latest[taxon] = child;
+            });
+        });
+        const size_t span = 4096;
+        auto start_chunks = [&](bool totals) {
+            parallel_for((n + span - 1) / span, threads, [&](size_t s) {
+                for (size_t taxon = s * span; taxon < std::min(n, (s + 1) * span); ++taxon) {
+                    uint32_t position = 0;
+                    Id previous = none;
+                    for (size_t k = 0; k < chunks; ++k) {
+                        const size_t slot = k * n + taxon;
+                        at[slot] = position;
+                        position += count[slot];
+                        if (encode) {
+                            before[slot] = previous;
+                            if (count[slot])
+                                previous = last[slot];
+                        }
+                    }
+                    if (totals)
+                        offsets[taxon + 1] = position;
+                }
+            });
+        };
+        start_chunks(true);
         for (size_t i = 1; i < offsets.size(); ++i)
             offsets[i] += offsets[i - 1];
         if (!encode) {
             memberships.resize(offsets.back());
-            std::vector<uint64_t> cursor = offsets;
-            for (Id child = 0; child < observed.child_sets.size(); ++child) {
-                Id set = observed.child_sets[child];
-                visit_taxa(set, [&](Id taxon) { memberships[cursor[taxon]++] = child; });
-            }
+            parallel_for(chunks, threads, [&](size_t k) {
+                uint32_t *next = at.data() + k * n;
+                each_child(k, [&](Id child, Id taxon) {
+                    memberships[offsets[taxon] + next[taxon]++] = child;
+                });
+            });
             return;
         }
+        std::vector<uint64_t> length(chunks * n, 0);
+        parallel_for(chunks, threads, [&](size_t k) {
+            uint32_t *next = at.data() + k * n;
+            Id *previous = before.data() + k * n;
+            uint64_t *bytes_of = length.data() + k * n;
+            each_child(k, [&](Id child, Id taxon) {
+                const uint32_t i = next[taxon]++;
+                bytes_of[taxon] += varint_size(i % block ? child - previous[taxon] : child);
+                previous[taxon] = child;
+            });
+        });
         block_first.assign(n + 1, 0);
-        std::vector<uint64_t> cursor(n, 0);
         uint64_t total = 0;
         for (size_t taxon = 0; taxon < n; ++taxon) {
-            const uint64_t count = offsets[taxon + 1] - offsets[taxon];
-            block_first[taxon + 1] = block_first[taxon] + (count + block - 1) / block;
-            cursor[taxon] = total;
-            total += length[taxon];
+            const uint64_t memberships_of = offsets[taxon + 1] - offsets[taxon];
+            block_first[taxon + 1] = block_first[taxon] + (memberships_of + block - 1) / block;
+            for (size_t k = 0; k < chunks; ++k) {
+                const uint64_t chunk_bytes = length[k * n + taxon];
+                length[k * n + taxon] = total;
+                total += chunk_bytes;
+            }
         }
-        std::vector<uint64_t>().swap(length);
         bytes.resize(total + 8); // read_gap's padding
         block_at.resize(block_first[n]);
-        std::vector<uint64_t> seen(n, 0);
-        for (Id child = 0; child < observed.child_sets.size(); ++child) {
-            Id set = observed.child_sets[child];
-            visit_taxa(set, [&](Id taxon) {
-                const uint64_t k = seen[taxon]++;
-                if (k % block == 0)
-                    block_at[block_first[taxon] + k / block] = cursor[taxon];
+        start_chunks(false);
+        parallel_for(chunks, threads, [&](size_t k) {
+            uint32_t *next = at.data() + k * n;
+            Id *previous = before.data() + k * n;
+            uint64_t *cursor = length.data() + k * n;
+            each_child(k, [&](Id child, Id taxon) {
+                const uint32_t i = next[taxon]++;
+                if (i % block == 0)
+                    block_at[block_first[taxon] + i / block] = cursor[taxon];
                 uint8_t *out = bytes.data() + cursor[taxon];
-                cursor[taxon] = write_varint(out, k % block ? child - last[taxon] : child) -
-                                bytes.data();
-                last[taxon] = child;
+                cursor[taxon] =
+                    write_varint(out, i % block ? child - previous[taxon] : child) - bytes.data();
+                previous[taxon] = child;
             });
-        }
+        });
     }
 
     uint64_t bytes_used() const {
@@ -448,6 +596,10 @@ using GroupScores = std::array<SignedScore, 3>;
 struct ColourStateBase {
     virtual ~ColourStateBase() = default;
     virtual GroupScores groups(const GreedyTree &, Id, Id, Id) = 0;
+    // Evaluations, recoloured species and membership updates so far.
+    virtual std::array<uint64_t, 3> work() const {
+        return {{0, 0, 0}};
+    }
 };
 
 template <class Count> class ColourState final : public ColourStateBase {
@@ -562,7 +714,11 @@ template <class Count> class SharedColourState final : public ColourStateBase {
     std::vector<int8_t> colours, desired;
     std::vector<uint32_t> marks;
     std::vector<Unit> units;
-    std::vector<Id> changed;
+    // changed: species whose colour moves in this evaluation; active: the
+    // species coloured now. Outside active, colours and desired are both -1,
+    // so an evaluation only reads the species it colours or uncolours.
+    std::vector<Id> changed, active;
+    uint64_t evaluations = 0, recoloured = 0, memberships = 0;
     std::vector<std::vector<std::vector<Item>>> scatter; // [worker][bucket]
     std::vector<Bucket> buckets;
     // Buckets are child ranges that start at partition boundaries, so that
@@ -616,19 +772,17 @@ template <class Count> class SharedColourState final : public ColourStateBase {
             std::fill(marks.begin(), marks.end(), 0);
             epoch = 1;
         }
-        changed.clear();
         units.clear();
         // A unit is one block of the encoded index.
         constexpr uint64_t unit_size = ColourIndex::block;
         uint64_t work = 0;
-        for (Id taxon = 0; taxon < index.taxa; ++taxon) {
-            if (desired[taxon] == colours[taxon])
-                continue;
-            changed.push_back(taxon);
+        for (const Id taxon : changed) {
             for (uint64_t at = index.offsets[taxon]; at < index.offsets[taxon + 1]; at += unit_size)
                 units.push_back({taxon, at, std::min(at + unit_size, index.offsets[taxon + 1])});
             work += index.offsets[taxon + 1] - index.offsets[taxon];
         }
+        recoloured += changed.size();
+        memberships += work;
         if (changed.empty())
             return;
         const bool split = work >= serial_work && team > 1;
@@ -653,10 +807,11 @@ template <class Count> class SharedColourState final : public ColourStateBase {
                     const Item tag = Item(colours[unit.taxon] + 1) << 32 |
                                      Item(desired[unit.taxon] + 1) << 40;
                     auto &lists = scatter[w];
+                    // A species' children ascend, so its bucket only moves on.
+                    size_t b = 0;
                     index.visit(unit.taxon, unit.begin, unit.end, [&](Id child) {
-                        const size_t b = bucket_count == 1 ? 0 :
-                            size_t(std::upper_bound(bounds.begin() + 1, bounds.end(), child) -
-                                   bounds.begin() - 1);
+                        while (b + 1 < bucket_count && bounds[b + 1] <= child)
+                            ++b;
                         lists[b].push_back(tag | child);
                     });
                 }
@@ -709,6 +864,7 @@ template <class Count> class SharedColourState final : public ColourStateBase {
             bounds.push_back(ix.parts[parts * b / (4 * team)]);
     }
 
+    // The three groups are disjoint subtrees, so each species is listed once.
     GroupScores groups(const GreedyTree &tree, Id a, Id b, Id c) override {
         const std::array<Id, 3> groups{{a, b, c}};
         // present[k][x]: species of group k now holding colour x.
@@ -732,14 +888,37 @@ template <class Count> class SharedColourState final : public ColourStateBase {
                 best = order;
             }
         } while (std::next_permutation(order.begin(), order.end()));
-        std::fill(desired.begin(), desired.end(), int8_t(-1));
+        // Uncolour the species coloured now, colour the three groups, and
+        // collect the species whose colour differs: those of active first,
+        // then the newly coloured ones (colour -1, hence not in active).
+        for (const Id taxon : active)
+            desired[taxon] = -1;
         for (int k = 0; k < 3; ++k) {
             const GreedyNode &node = tree.nodes[groups[k]];
             for (uint32_t pos = node.lo; pos < node.hi; ++pos)
                 desired[tree.leaves[pos]] = static_cast<int8_t>(best[k]);
         }
+        changed.clear();
+        for (const Id taxon : active)
+            if (desired[taxon] != colours[taxon])
+                changed.push_back(taxon);
+        active.clear();
+        for (int k = 0; k < 3; ++k) {
+            const GreedyNode &node = tree.nodes[groups[k]];
+            for (uint32_t pos = node.lo; pos < node.hi; ++pos) {
+                const Id taxon = tree.leaves[pos];
+                if (colours[taxon] < 0)
+                    changed.push_back(taxon);
+                active.push_back(taxon);
+            }
+        }
+        ++evaluations;
         update();
         return {{totals[2 - best[2]], totals[2 - best[1]], totals[2 - best[0]]}};
+    }
+
+    std::array<uint64_t, 3> work() const override {
+        return {{evaluations, recoloured, memberships}};
     }
 };
 
@@ -952,13 +1131,23 @@ void refine_nni(GreedyTree &tree, const ColourIndex &index, const Config &cfg) {
     // A node's choice depends only on the groups below it, so a cached choice
     // stays valid until a move changes one of those groups. The move is the
     // first improving node in postorder.
+    //
+    // A move at `parent` changes the species set of `child` only, so only the
+    // choices of child, parent and grandparent can change; sibling, a and b
+    // keep their subtrees and hence their (zero) choices. Every node before
+    // the subtree of `parent` in postorder was passed with choice 0 and lies
+    // outside that subtree, so the next scan resumes at the subtree's first
+    // position, and only the subtree is laid out again. Each step therefore
+    // finds the same move as a rescan of the whole tree.
     std::vector<int> cache(tree.nodes.size(), INT_MIN);
     int applied = 0;
+    tree.refresh();
+    size_t from = 0;
     for (int move = 0; move < limit; ++move) {
-        tree.refresh();
         Id parent = none;
         int choice = 0;
-        for (Id node : tree.postorder) {
+        for (size_t at = from; at < tree.postorder.size(); ++at) {
+            const Id node = tree.postorder[at];
             if (cache[node] == INT_MIN)
                 cache[node] = nni_choice(tree, node, *scorer);
             if (cache[node]) {
@@ -984,14 +1173,19 @@ void refine_nni(GreedyTree &tree, const ColourIndex &index, const Config &cfg) {
         else
             p.left = moved;
         tree.nodes[moved].parent = parent;
-        for (Id changed : {grandparent, parent, child, sibling, a, b})
+        for (Id changed : {grandparent, parent, child})
             if (changed != none)
                 cache[changed] = INT_MIN;
+        tree.refresh_subtree(parent);
+        from = tree.post_begin(parent);
         ++applied;
     }
     tree.refresh();
+    const auto work = scorer->work();
     log(cfg, "S3 triplet NNI: " + std::to_string(applied) + " improving moves (limit " +
-        std::to_string(limit) + " per guide)");
+        std::to_string(limit) + " per guide); " + std::to_string(work[0]) + " evaluations, " +
+        std::to_string(work[1]) + " species recoloured, " + std::to_string(work[2]) +
+        " memberships updated");
 }
 
 struct GroupPair {
@@ -1091,31 +1285,79 @@ void attach_partition(GreedyTree &tree, Id edge, Id partition) {
 size_t attach_partition_groups(GreedyTree &tree,
                                const std::vector<std::vector<Id>> &groups,
                                const std::vector<Id> &edges,
-                               std::vector<Matrix> &matrices, const Config &cfg) {
+                               std::vector<Matrix> &matrices, const Config &cfg,
+                               size_t budget = 0) {
     std::vector<Id> jobs;
-    size_t largest = 1;
     for (Id i = 0; i < groups.size(); ++i)
-        if (!groups[i].empty()) {
+        if (!groups[i].empty())
             jobs.push_back(i);
-            largest = std::max(largest, groups[i].size());
-        }
     // UPGMA has a triangular (2m-1)-cluster matrix and a lazy pair heap.
-    // Conservatively charge 64m^2 bytes per active worker; retained results
-    // contain only O(n) nodes. Always permit one oversized group to progress.
-    constexpr size_t scratch_budget = size_t(256) << 20;
-    const size_t square_limit = scratch_budget / 64;
-    const size_t max_workers = largest > square_limit / largest
-                                   ? 1
-                                   : std::max<size_t>(1, scratch_budget / (64 * largest * largest));
-    const int workers = static_cast<int>(std::min<size_t>(
-        std::max(1, cfg.threads), std::min(std::max<size_t>(1, jobs.size()), max_workers)));
+    // Conservatively charge 64m^2 bytes per running group; retained results
+    // contain only O(n) nodes. A single worker count set by the largest group
+    // ran a 1M-species round on one worker, so each group is admitted on its
+    // own charge instead: largest first, in that order, while the running
+    // charges fit the budget. A group over the budget runs alone. The trees
+    // are attached below in group order, so the result does not depend on
+    // which worker built which group or when.
+    // A quarter of the available memory, at least the old 256 MiB and at most
+    // 32 GiB: a container may report a limit well above what it was rented
+    // with. Tests pass a budget to make groups wait.
+    if (!budget)
+        budget = std::clamp(available_memory_bytes() / 4, size_t(256) << 20, size_t(32) << 30);
+    auto charge = [&](Id i) {
+        const size_t m = groups[i].size();
+        return m > (SIZE_MAX / 64) / m ? SIZE_MAX : 64 * m * m;
+    };
+    std::vector<Id> order = jobs;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](Id a, Id b) { return groups[a].size() > groups[b].size(); });
+    const int workers = static_cast<int>(
+        std::min<size_t>(std::max(1, cfg.threads), std::max<size_t>(1, jobs.size())));
     std::vector<std::unique_ptr<GreedyTree>> built(groups.size());
-    parallel_for(jobs.size(), workers, [&](size_t at) {
-        const Id i = jobs[at];
-        auto local = std::make_unique<GreedyTree>(groups[i].size());
-        local->root = group_upgma(*local, groups[i], matrices[i]);
-        matrices[i] = Matrix{}; // No other worker reads this group's matrix.
-        built[i] = std::move(local);
+    std::mutex admission;
+    std::condition_variable turn;
+    size_t claimed = 0, admitted = 0, running = 0, peak_running = 0;
+    bool failed = false;
+    parallel_for(size_t(workers), workers, [&](size_t) {
+        while (true) {
+            size_t at, cost;
+            {
+                std::unique_lock<std::mutex> lock(admission);
+                if (failed || claimed == order.size())
+                    return;
+                at = claimed++;
+                cost = charge(order[at]);
+                turn.wait(lock, [&] {
+                    return failed || (admitted == at && (!running || cost <= budget - std::min(budget, running)));
+                });
+                if (failed)
+                    return;
+                ++admitted;
+                running += cost;
+                peak_running = std::max(peak_running, running);
+            }
+            turn.notify_all();
+            struct Release {
+                std::mutex &mutex;
+                std::condition_variable &turn;
+                size_t &running, cost;
+                bool &failed, done = false;
+                ~Release() {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        running -= cost;
+                        failed = failed || !done;
+                    }
+                    turn.notify_all();
+                }
+            } release{admission, turn, running, cost, failed};
+            const Id i = order[at];
+            auto local = std::make_unique<GreedyTree>(groups[i].size());
+            local->root = group_upgma(*local, groups[i], matrices[i]);
+            matrices[i] = Matrix{}; // No other worker reads this group's matrix.
+            built[i] = std::move(local);
+            release.done = true;
+        }
     });
     for (Id i : jobs) {
         const Id partition = append_group(tree, *built[i]);
@@ -1123,7 +1365,10 @@ size_t attach_partition_groups(GreedyTree &tree,
         attach_partition(tree, edges[i], partition);
     }
     log(cfg, "S3 partition UPGMA: " + std::to_string(jobs.size()) + " independent trees, " +
-                 std::to_string(workers) + " bounded CPU workers");
+                 std::to_string(workers) + " CPU workers admitted by scratch charge (budget " +
+                 std::to_string(budget >> 20) + " MiB, peak " +
+                 std::to_string(std::min(peak_running, SIZE_MAX - 1) >> 20) + " MiB, largest group " +
+                 std::to_string(order.empty() ? 0 : groups[order[0]].size()) + ")");
     return jobs.size();
 }
 
@@ -1457,6 +1702,331 @@ Id partition_triplet_dp(GreedyTree &target, const Genes &genes,
     return append_partition(target, inferred.tree, selected);
 }
 
+// Production S3 distributes disjoint edge groups in one component sweep. The
+// DP variant needs original event-tagged gene restrictions as well. Retain
+// those restrictions as compact streams, not a forest of node graphs, and
+// consume/release one local GPU DP at a time in the original edge order.
+struct PartitionInput {
+    CompactGenes genes;
+    std::shared_ptr<LeafSpecies> leaves = std::make_shared<LeafSpecies>();
+    CompactComponents components;
+    std::vector<Id> source;
+    PartitionInput() { genes.leaves=leaves; }
+};
+struct PartitionInputs {
+    std::vector<PartitionInput> groups;
+    std::vector<int> group_of;
+    std::vector<Id> local_of;
+};
+
+namespace partition_distribution {
+struct Item { Id group, local; uint32_t meeting; };
+struct Run { Id group; Tree tree; };
+struct Scratch {
+    std::vector<uint32_t> last, minima, operators;
+    std::vector<Id> values;
+    std::vector<Item> items;
+};
+
+// The LCA between successive retained leaves gives their induced topology.
+// Keep its event bit too: duplications must NOT become scoring observations.
+template <class Species>
+std::vector<Run> distribute(const Species &species,const uint32_t *gaps,size_t count,
+                            const PartitionInputs &inputs,Scratch &s) {
+    s.last.resize(inputs.groups.size(),UINT32_MAX);
+    s.minima.clear(); s.items.clear();
+    for (uint32_t p=0;p<count;++p) {
+        if (p) {
+            while (!s.minima.empty() && (gaps[s.minima.back()]>>1)>=(gaps[p-1]>>1))
+                s.minima.pop_back();
+            s.minima.push_back(p-1);
+        }
+        const Id x=species[p];
+        const int group=inputs.group_of.at(x);
+        if (group<0) continue;
+        uint32_t meet=0;
+        if (s.last[group]!=UINT32_MAX) {
+            auto at=std::lower_bound(s.minima.begin(),s.minima.end(),s.last[group]);
+            if (at==s.minima.end()) throw std::logic_error("missing group LCA");
+            meet=gaps[*at];
+        }
+        s.last[group]=p;
+        s.items.push_back({Id(group),inputs.local_of[x],meet});
+    }
+    for (const Item &i:s.items) s.last[i.group]=UINT32_MAX;
+    std::stable_sort(s.items.begin(),s.items.end(),
+        [](const Item &a,const Item &b) { return a.group<b.group; });
+    std::vector<Run> result;
+    for (size_t first=0;first<s.items.size();) {
+        size_t end=first+1;
+        while (end<s.items.size() && s.items[end].group==s.items[first].group) ++end;
+        Tree tree;
+        tree.nodes.reserve(2*(end-first)-1); tree.leaves.reserve(end-first);
+        s.operators.clear(); s.values.clear();
+        auto reduce=[&] {
+            const uint32_t gap=s.operators.back(); s.operators.pop_back();
+            const Id right=s.values.back(); s.values.pop_back();
+            const Id left=s.values.back(); s.values.pop_back();
+            const Id id=Id(tree.nodes.size());
+            Node node; node.child=left; node.event=(gap&1)?SPECIATION:DUPLICATION;
+            node.lo=tree.nodes[left].lo; node.hi=tree.nodes[right].hi;
+            tree.nodes.push_back(node);
+            tree.nodes[left].parent=tree.nodes[right].parent=id;
+            tree.nodes[left].next=right; tree.nodes[right].next=none;
+            s.values.push_back(id);
+        };
+        for (size_t i=first;i<end;++i) {
+            if (i>first) {
+                const uint32_t gap=s.items[i].meeting;
+                while (!s.operators.empty() && (s.operators.back()>>1)>(gap>>1)) reduce();
+                s.operators.push_back(gap);
+            }
+            Node leaf; leaf.taxon=s.items[i].local;
+            leaf.lo=uint32_t(tree.leaves.size()); leaf.hi=leaf.lo+1;
+            tree.leaves.push_back(leaf.taxon);
+            s.values.push_back(Id(tree.nodes.size())); tree.nodes.push_back(leaf);
+        }
+        while (!s.operators.empty()) reduce();
+        if (s.values.size()!=1) throw std::logic_error("invalid induced group tree");
+        tree.root=s.values.back();
+        result.push_back({s.items[first].group,std::move(tree)});
+        first=end;
+    }
+    return result;
+}
+void append_component(PartitionInput &input,const Tree &tree,Id source) {
+    auto &c=input.components;
+    uint64_t bit=2*c.leaf_off.back()-c.size();
+    c.shape.resize((bit+tree.nodes.size()+63)/64,0);
+    for (const Node &node:tree.nodes) {
+        if (node.child!=none) c.shape[bit>>6]|=uint64_t(1)<<(bit&63);
+        ++bit;
+    }
+    c.taxa.insert(c.taxa.end(),tree.leaves.begin(),tree.leaves.end());
+    c.leaf_off.push_back(c.taxa.size());
+    c.scope_tree.push_back(0); c.scope_lo.push_back(0); c.scope_hi.push_back(0);
+    input.source.push_back(source);
+}
+
+// Bounded source windows, largest first on workers, stable append in family /
+// component order. No workers modify the shared per-group compact streams.
+template <class Size,class Build,class Append>
+void sweep(size_t count,const Config &cfg,Size size,Build build,Append append) {
+    const size_t widest=std::min<size_t>(256,4*size_t(std::max(1,cfg.threads)));
+    const size_t budget=std::clamp(available_memory_bytes()/16,size_t(16)<<20,size_t(1)<<30);
+    for (size_t first=0;first<count;) {
+        size_t end=first,bytes=0;
+        while (end<count && end-first<widest) {
+            size_t cost=size(end)*80;
+            if (end>first && cost>budget-std::min(bytes,budget)) break;
+            bytes+=cost; ++end;
+        }
+        std::vector<std::vector<Run>> ready(end-first);
+        std::vector<size_t> order(end-first); std::iota(order.begin(),order.end(),0);
+        std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b) {
+            return size(first+a)>size(first+b);
+        });
+        parallel_for(order.size(),cfg.threads,[&](size_t at) {
+            thread_local Scratch scratch;
+            const size_t i=order[at]; ready[i]=build(first+i,scratch);
+        });
+        for (size_t i=0;i<ready.size();++i)
+            for (auto &run:ready[i]) append(first+i,run);
+        first=end;
+    }
+}
+} // namespace partition_distribution
+
+template <class Genes>
+std::unique_ptr<PartitionInputs> distribute_partition_inputs(const Genes &genes,
+    const CompactComponents &components,const std::vector<std::vector<Id>> &groups,
+    size_t n,const Config &cfg,const DenseForest *existing=nullptr) {
+    auto result=std::make_unique<PartitionInputs>();
+    result->groups.resize(groups.size()); result->group_of.assign(n,-1);
+    result->local_of.assign(n,none);
+    for (Id g=0;g<groups.size();++g) if (groups[g].size()>=3)
+        for (Id i=0;i<groups[g].size();++i) {
+            Id x=groups[g][i];
+            if (result->group_of.at(x)>=0) throw std::invalid_argument("overlapping DP groups");
+            result->group_of[x]=int(g); result->local_of[x]=i;
+        }
+    DenseForest own;
+    if (!existing) {
+        bool ok;
+        if constexpr (std::is_same_v<Genes,CompactGenes>)
+            ok=make_dense_forest(CompactGeneTrees(genes),n,cfg.threads,own);
+        else ok=make_dense_forest(HeldGeneTrees(genes),n,cfg.threads,own);
+        if (!ok) return nullptr; // exact legacy restriction for nonbinary genes
+        existing=&own;
+    }
+    const DenseForest &forest=*existing;
+    using namespace partition_distribution;
+    sweep(forest.trees(),cfg,[&](size_t t) { return forest.offsets[t+1]-forest.offsets[t]; },
+        [&](size_t t,Scratch &s) {
+            const uint64_t first=forest.offsets[t],count=forest.offsets[t+1]-first;
+            return distribute(forest.species.data()+first,forest.gaps.data()+first,count,*result,s);
+        },[&](size_t,Run &run) {
+            auto &input=result->groups[run.group];
+            if (!input.genes.append(run.tree)) throw std::logic_error("nonbinary packed DP gene");
+            input.leaves->species.insert(input.leaves->species.end(),run.tree.leaves.begin(),run.tree.leaves.end());
+            input.leaves->offsets.push_back(input.leaves->species.size());
+        });
+    // append() sets one bits only. As with read_compact_genes, provision the
+    // trailing zero words too (all-speciation groups have no set event bit).
+    for (auto &input:result->groups) {
+        input.genes.shape.resize((input.genes.node_off.back()+63)/64,0);
+        input.genes.events.resize((input.genes.inner_off.back()+63)/64,0);
+    }
+    sweep(components.size(),cfg,[&](size_t c) { return components.leaves(c); },
+        [&](size_t c,Scratch &s) {
+            thread_local Tree tree;
+            thread_local std::vector<Id> species;
+            thread_local std::vector<uint32_t> gaps;
+            if (!dense_placement_detail::flatten(components.tree(c,tree),n,species,gaps))
+                throw std::logic_error("nonbinary DP component");
+            return distribute(species,gaps.data(),species.size(),*result,s);
+        },[&](size_t c,Run &run) { append_component(result->groups[run.group],run.tree,Id(c)); });
+    log(cfg,"S3 partition DP distribution: one leaf sweep per original gene and DISCO component; compact group streams");
+    return result;
+}
+
+struct LocalPartitionComponents {
+    const PartitionInput &input;
+    const CompactComponents &original;
+    const PartitionInputs &all;
+    Id group;
+    size_t taxa;
+    size_t size() const { return input.components.size(); }
+    const Tree &tree(size_t c,Tree &scratch) const { return input.components.tree(c,scratch); }
+    void restricted(size_t c,const std::vector<int> &map,Tree &out) const {
+        input.components.restricted(c,map,out);
+    }
+    void missing(size_t c,const std::vector<Id> &,const std::vector<int> &,Bits &out) const {
+        out.clear();
+        thread_local std::vector<uint8_t> state;
+        state.assign(taxa,0);
+        const Id source=input.source.at(c);
+        const uint64_t base=original.positions->offsets[original.scope_tree[source]];
+        for (uint64_t at=base+original.scope_lo[source];at<base+original.scope_hi[source];++at) {
+            const Id x=original.positions->species[at];
+            if (all.group_of[x]==int(group)) state[all.local_of[x]]=1;
+        }
+        for (uint64_t at=input.components.leaf_off[c];at<input.components.leaf_off[c+1];++at)
+            state[input.components.taxa[at]]=0;
+        for (Id x=0;x<taxa;++x) if (state[x]) {
+            if (out.size()<=x/64) out.resize(x/64+1,0);
+            out[x/64]|=uint64_t(1)<<(x&63);
+        }
+    }
+};
+
+struct PreparedPartitionDP {
+    Registry registry;
+    Observations observed;
+    CandidateSpace candidates;
+    double observations=0,candidate_seconds=0;
+    PreparedPartitionDP(size_t n,Intersection mode):observed(mode),candidates(n,mode) {}
+};
+std::unique_ptr<PreparedPartitionDP> prepare_partition_dp(PartitionInputs &all,Id group,
+    const CompactComponents &original,const Registry &registry,
+    const std::vector<Id> &selected,const Config &cfg) {
+    auto &input=all.groups.at(group);
+    auto prepared=std::make_unique<PreparedPartitionDP>(selected.size(),cfg.intersection);
+    auto start=std::chrono::steady_clock::now();
+    for (Id x:selected) prepared->registry.add(registry.names.at(x));
+    prepared->observed=build_observations(CompactGeneTrees(input.genes),cfg.intersection,cfg.threads);
+    prepared->observed.sets.freeze();
+    input.genes=CompactGenes{}; input.leaves.reset();
+    prepared->observations=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    start=std::chrono::steady_clock::now();
+    std::vector<Id> identity(selected.size()); std::iota(identity.begin(),identity.end(),0);
+    backbone_guides(LocalPartitionComponents{input,original,all,group,selected.size()},
+                    identity,selected.size(),cfg,&prepared->candidates);
+    input.components=CompactComponents{}; std::vector<Id>().swap(input.source);
+    prepared->candidate_seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    return prepared;
+}
+InferenceResult finish_partition_dp(PreparedPartitionDP &prepared,const Config &cfg) {
+    // Cross-tree CUDA and weights have one owner. Small-group CPU preparation
+    // can run concurrently without competing device allocations or log order.
+    log(cfg,"S3 backbone restriction and observations: "+std::to_string(prepared.observations)+" s");
+    auto start=std::chrono::steady_clock::now();
+    if (cfg.cross_tree) prepared.candidates.add_cross(cfg);
+    prepared.candidates.finalize(); prepared.candidates.freeze();
+    prepared.candidate_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    log(cfg,"S3 backbone candidate preparation: "+std::to_string(prepared.candidate_seconds)+" s");
+    start=std::chrono::steady_clock::now();
+    auto inferred=infer(prepared.candidates,prepared.observed,prepared.registry,cfg);
+    s3_elapsed(cfg,"backbone scoring and DP",start);
+    return inferred;
+}
+[[maybe_unused]] InferenceResult distributed_partition_dp(PartitionInputs &all,Id group,
+    const CompactComponents &original,const Registry &registry,
+    const std::vector<Id> &selected,const Config &cfg) {
+    auto prepared=prepare_partition_dp(all,group,original,registry,selected,cfg);
+    return finish_partition_dp(*prepared,cfg);
+}
+
+template <class Genes>
+size_t attach_partition_dps(GreedyTree &tree,const Genes &genes,
+    const CompactComponents &components,const Registry &registry,
+    const std::vector<std::vector<Id>> &groups,const std::vector<Id> &edges,
+    const Config &cfg,const DenseForest *forest=nullptr) {
+    auto start=std::chrono::steady_clock::now();
+    auto inputs=distribute_partition_inputs(genes,components,groups,registry.size(),cfg,forest);
+    s3_elapsed(cfg,"partition DP compact distribution",start);
+    size_t count=0,largest_wave=0;
+    const size_t budget=std::clamp(available_memory_bytes()/16,size_t(16)<<20,size_t(1)<<30);
+    for (Id first=0;first<edges.size();) {
+        Id end=first;
+        size_t charge=0,jobs=0;
+        while (end<edges.size()) {
+            const size_t m=groups[end].size();
+            // >=64-species similarities can use CUDA: prepare those alone on
+            // the caller with the normal inner workers and device ownership.
+            if (!inputs || m>=64) { if (end==first) ++end; break; }
+            if (m>=3) {
+                const auto &p=inputs->groups[end];
+                size_t cost=128*(p.leaves->species.size()+p.components.taxa.size())+16*m*m;
+                if (end>first && (jobs>=size_t(std::max(1,cfg.threads)) ||
+                                   cost>budget-std::min(budget,charge))) break;
+                charge+=cost; ++jobs;
+            }
+            ++end;
+        }
+        std::vector<std::unique_ptr<PreparedPartitionDP>> ready(end-first);
+        if (inputs) {
+            const bool cooperative=end-first==1 && groups[first].size()>=64;
+            Config local=cfg; local.quiet=true;
+            if (!cooperative) local.threads=1; // no nested executor starvation
+            parallel_for(end-first,cooperative?1:cfg.threads,[&](size_t i) {
+                Id g=first+Id(i);
+                if (groups[g].size()>=3)
+                    ready[i]=prepare_partition_dp(*inputs,g,components,registry,groups[g],local);
+            });
+            largest_wave=std::max(largest_wave,jobs);
+        }
+        for (Id g=first;g<end;++g) {
+            if (groups[g].empty()) continue;
+            ++count;
+            Id root;
+            if (!ready[g-first])
+                root=partition_triplet_dp(tree,genes,components,registry,groups[g],cfg);
+            else {
+                log(cfg,"S3 partition triplet DP: "+std::to_string(groups[g].size())+" taxa");
+                auto inferred=finish_partition_dp(*ready[g-first],cfg);
+                ready[g-first].reset();
+                root=append_partition(tree,inferred.tree,groups[g]);
+            }
+            attach_partition(tree,edges[g],root);
+        }
+        first=end;
+    }
+    log(cfg,"S3 partition DP preparation: up to "+std::to_string(largest_wave)+
+            " independent CPU workspaces per bounded wave; ordered CUDA scoring and attachment");
+    return count;
+}
+
 } // namespace
 
 namespace {
@@ -1556,7 +2126,7 @@ std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<T
         encode_colour = value == "encoded";
     }
     const auto colour_start = std::chrono::steady_clock::now();
-    ColourIndex colour(observed, n, encode_colour);
+    ColourIndex colour(observed, n, encode_colour, cfg.threads);
     log(cfg, "S3 colour index: " + std::to_string(colour.offsets.back()) + " memberships, " +
                  std::to_string(colour.bytes_used() >> 20) + " MiB " +
                  (colour.encoded ? "encoded" : "plain"));
@@ -1658,7 +2228,7 @@ std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<T
                 std::vector<Id> queries(order.begin() + at, order.begin() + at + count);
                 std::vector<std::vector<Id>> best_edges(count);
                 if (gpu) {
-                    auto totals = gpu->evaluate(queries);
+                    const auto &totals = gpu->evaluate_reused(queries);
                     if (totals.size() != count)
                         throw std::runtime_error("S3 CUDA placement returned an invalid batch");
                     parallel_for(count, cfg.threads, [&](size_t i) {
@@ -1685,17 +2255,11 @@ std::vector<Tree> generate_s6_from(const std::vector<Tree> &genes, std::vector<T
         } // Placement states/device buffers have no readers during UPGMA or NNI.
         s3_elapsed(cfg, "fixed-backbone placements", start);
         start = std::chrono::steady_clock::now();
-        // Each partition DP releases its restricted forest before scoring.
-        size_t nonempty = 0;
-        for (size_t i = 0; i < edges.size(); ++i) {
-            if (groups[i].empty())
-                continue;
-            ++nonempty;
-            const Id partition =
-                compact ? partition_triplet_dp(tree, compact_genes, disco, registry, groups[i], cfg)
-                        : partition_triplet_dp(tree, genes, disco, registry, groups[i], cfg);
-            attach_partition(tree, edges[i], partition);
-        }
+        // Reuse the placement forest; one disjoint-group distribution,
+        // compact local inputs, deterministic GPU DP and attachment.
+        const size_t nonempty = compact
+            ? attach_partition_dps(tree,compact_genes,disco,registry,groups,edges,cfg,dense?&forest:nullptr)
+            : attach_partition_dps(tree,genes,disco,registry,groups,edges,cfg,dense?&forest:nullptr);
         s3_elapsed(cfg, "partition tree construction and attachment", start);
         tree.refresh();
         log(cfg, "S3 round " + std::to_string(round + 1) + "/" + std::to_string(cfg.rounds) + ": " +

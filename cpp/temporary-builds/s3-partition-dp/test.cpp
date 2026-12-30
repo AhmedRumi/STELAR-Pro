@@ -197,21 +197,111 @@ void check_prepartition(const Config &cfg) {
         }
     }
 }
+
+void check_distribution(const Config &cfg) {
+    Registry registry;
+    std::vector<Tree> genes{
+        parse_newick(balanced(0,129)+";",registry),
+        parse_newick("(("+balanced(0,47)+","+balanced(0,23)+")D,"+balanced(47,129)+")S;",registry),
+        parse_newick("(((s3,s7)S,(s3,s18)S)D,(s64,s128)S)S;",registry)};
+    std::string comb="s0";
+    for (Id x=1;x<129;++x) comb="("+comb+",s"+std::to_string(x)+")S";
+    genes.push_back(parse_newick(comb+";",registry));
+    const size_t n=registry.size();
+    const std::vector<std::vector<Id>> groups{{18,7,3},{128,64,0,19,41},{4,9},{6},{2,1,127}};
+    const auto original=compact_disco(genes,n,Scope::DUPLICATION,"test",cfg);
+    for (bool packed:{false,true}) {
+        CompactGenes compact;
+        assert(CompactGenes::build(genes,LeafSpecies::of(genes),compact));
+        auto inputs=packed?distribute_partition_inputs(compact,original,groups,n,cfg)
+                          :distribute_partition_inputs(genes,original,groups,n,cfg);
+        assert(inputs);
+        for (Id g=0;g<groups.size();++g) {
+            const auto &selected=groups[g];
+            if (selected.size()<3) continue;
+            std::vector<int> map(n,-1);
+            Registry local;
+            for (Id i=0;i<selected.size();++i) { map[selected[i]]=i; local.add(registry.names[selected[i]]); }
+            auto restricted=restrict_genes(genes,selected,n,cfg.threads);
+            const auto &input=inputs->groups[g];
+            assert(input.genes.size()==restricted.size());
+            for (size_t t=0;t<restricted.size();++t) {
+                Tree actual; input.genes.tree(t,actual);
+                assert(newick(actual,local,true)==newick(restricted[t],local,true));
+            }
+            LocalPartitionComponents component{input,original,*inputs,g,selected.size()};
+            size_t count=0;
+            std::vector<Id> identity(selected.size()); std::iota(identity.begin(),identity.end(),0);
+            for (size_t c=0;c<original.size();++c) {
+                Tree expected; original.restricted(c,map,expected);
+                if (expected.root==none) continue;
+                assert(input.source.at(count)==c);
+                Tree actual; component.tree(count,actual);
+                assert(newick(actual,local,true)==newick(expected,local,true));
+                Bits a,b; original.missing(c,selected,map,a);
+                component.missing(count,identity,std::vector<int>{},b);
+                assert(members(a)==members(b));
+                ++count;
+            }
+            assert(count==component.size());
+            auto expected=subset_triplet_dp(genes,original,registry,selected,cfg);
+            auto actual=distributed_partition_dp(*inputs,g,original,registry,selected,cfg);
+            assert(actual.score==expected.score && actual.scored==expected.scored);
+            assert(newick(actual.tree,local)==newick(expected.tree,local));
+            assert(inputs->groups[g].genes.size()==0 && inputs->groups[g].components.size()==0);
+        }
+    }
+    // Nonbinary original genes take exact restrict_tree rather than guessing
+    // a binary event tag for a multifurcation.
+    auto polytomy=parse_newick("(s0,s1,s2)S;",registry);
+    assert(!distribute_partition_inputs(std::vector<Tree>{polytomy},original,groups,n,cfg));
+}
+
+void check_large_groups(const Config &cfg) {
+    Registry registry;
+    std::vector<Tree> genes{parse_newick(balanced(0,131)+";",registry),
+        parse_newick("("+balanced(0,131)+","+balanced(0,23)+")D;",registry)};
+    auto components=compact_disco(genes,registry.size(),Scope::DUPLICATION,"test",cfg);
+    GreedyTree actual(registry.size()),expected(registry.size());
+    auto start=[](GreedyTree &tree) {
+        Id left=tree.leaf(129),right=tree.leaf(130);
+        tree.root=tree.joint(left,right); tree.refresh();
+    };
+    start(actual); start(expected);
+    const auto edges=actual.preorder;
+    std::vector<std::vector<Id>> groups(edges.size());
+    for (Id x=0;x<65;++x) groups[0].push_back(x);
+    for (Id x=65;x<129;++x) groups[1].push_back(x);
+    assert(attach_partition_dps(actual,genes,components,registry,groups,edges,cfg)==2);
+    for (Id g=0;g<groups.size();++g) if (!groups[g].empty()) {
+        Id root=partition_triplet_dp(expected,genes,components,registry,groups[g],cfg);
+        attach_partition(expected,edges[g],root);
+    }
+    actual.refresh(); expected.refresh();
+    assert(newick(actual.export_tree(),registry)==newick(expected.export_tree(),registry));
+}
 } // namespace
 
 int main(int argc, char **argv) {
     Config cfg;
+    cfg.mode = 3;
     cfg.compute = argc > 1 && std::string(argv[1]) == "--gpu" ? Config::GPU : Config::CPU;
     cfg.gpu_strict = cfg.compute == Config::GPU;
     cfg.quiet = true;
     cfg.threads = 4;
     cfg.seed = -17;
-    check_groups(cfg);
-    check_prepartition(cfg);
-    cfg.cross_tree = true;
-    check_groups(cfg);
-    check_prepartition(cfg);
+    for (auto mode:{Intersection::I1,Intersection::I2}) {
+        cfg.intersection=mode;
+        for (bool cross:{false,true}) {
+            cfg.cross_tree=cross;
+            check_groups(cfg);
+            check_distribution(cfg);
+            check_large_groups(cfg);
+            check_prepartition(cfg);
+        }
+    }
     std::cout << "Partition-DP: restricted oracle, original-only evidence, completion joins, "
+                 "one-pass event-tag/mask parity, 64/65-species groups, I1/I2, "
                  "tiny/zero-evidence groups, input immutability, unchanged backbone/placements, released gene trees, "
                  "1/4-worker determinism and CPU/GPU parity passed\n";
 }

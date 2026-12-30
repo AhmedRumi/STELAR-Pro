@@ -1,8 +1,9 @@
 # Temporary C++ s2: guide-bounded and corrected top-down scopes
 
 These two executables are isolated overlays of native s2 (Java S4). Compile
-with make cpu gpu; every object,
-including core and CUDA, is built under this directory.
+with make cpu gpu. Current production core/main/backend objects are shared;
+the temporary-only `s4_bridge.cpp` includes the current S2 source-backed
+algorithms without changing production source or linking a duplicate s4.o.
 
 ~~~
 bin/stelar-pro-cpp-s2-guide-bounded --search-space s2 -i genes.trees -o tree.tre
@@ -52,8 +53,9 @@ original tagged multicopy-gene triplet observations for final weights.
 
 ## Memory and parallelism
 
-Raw components are decomposed without provisional missing masks, since the new
-scope pass replaces every mask. At most min(32, threads) family plans coexist.
+As of 2026-12-30, raw components use production's compact leaf/shape streams,
+not retained node graphs. The scope pass stores only packed missing masks for
+those components. At most min(32, threads) family plans coexist.
 Full and residual masks are consumed on the live postorder frontier; retained
 per-cut masks are trimmed packed 64-bit words. A shared O(n log n) guide index
 uses leaf intervals, not one species bitset per guide node. Top-down workers
@@ -70,12 +72,19 @@ both kinds against the rank-table stages: masks, completions, guide and
 candidate counts, including list widths that force the search.
 
 Scope assignment and ordinary completion run across independent family/component
-slots. Candidate extraction is deterministic in input/component order. Completed
-graphs are destroyed immediately after a bounded batch is emitted; the code
-retains no completed forest. Scoring kernels are the unchanged native backend.
-Both executables inherit the production native preprocessing for ordinary s2:
-up to 32 family workers share one estimated 256 MiB admission budget, with
-ordered root/tag tie decisions and immediate family disposal.
+slots. Candidate fingerprints and exact pool lookups now use production's
+parallel batch `add_trees`; stable interning preserves input/component order.
+Only a bounded batch is expanded into trees, then destroyed immediately.
+The owning CLI releases original gene graphs after scope planning; final
+observations already own the indexes they need. Scoring kernels, adaptive
+available-memory/VRAM budgets, parsing and preprocessing are the current shared
+native implementation. Scope planning is logged separately from decomposition,
+similarity, anchors, UPGMA, completion and candidate insertion.
+
+The transfer preserves the scope algorithms and their original speciation
+exclusions. It applies to both top-down and guide-bounded because they share
+the construction path. The December 30 replay and tests are recorded under
+`cpp/validation/temporary-optimization-5000-20261230`.
 
 ## Tests
 

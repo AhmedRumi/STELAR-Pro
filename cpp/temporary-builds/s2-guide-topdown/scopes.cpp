@@ -2,6 +2,9 @@
 #include <fstream>
 #include <numeric>
 #include <sstream>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace stelar::scope_experiment {
 namespace {
@@ -163,13 +166,32 @@ struct Counts {
         blocked += b.blocked; top += b.top; inserted += b.inserted;
     }
 };
-void set_missing(const Component &c, Bits missing, std::vector<Tree> &disco) {
+struct ScopeStorage {
+    std::vector<Tree> *trees = nullptr; // tiny independent reference tests
+    const CompactComponents *compact = nullptr;
+    std::vector<Bits> *masks = nullptr;
+    size_t size() const { return trees ? trees->size() : compact->size(); }
+    bool matches(size_t c, const Bits &observed) const {
+        if (trees)
+            return trees->at(c).leaves.size()==cardinality(observed) &&
+                   subset(trees->at(c).taxa(),observed);
+        if (compact->leaves(c)!=cardinality(observed)) return false;
+        for (uint64_t k=compact->leaf_off[c];k<compact->leaf_off[c+1];++k)
+            if (!contains(observed,compact->taxa[k])) return false;
+        return true;
+    }
+    void put(size_t c, Bits missing) {
+        if (trees) {
+            trees->at(c).scoped=true;
+            trees->at(c).missing=std::move(missing);
+        } else masks->at(c)=std::move(missing);
+    }
+};
+void set_missing(const Component &c, Bits missing, ScopeStorage &disco) {
     if (c.source == std::numeric_limits<size_t>::max()) return;
-    auto &source = disco.at(c.source);
-    source.scoped = true;
-    source.missing = std::move(missing);
+    disco.put(c.source,std::move(missing));
 }
-Counts guide_scopes(Plan &plan, const GuideIndex &guide, std::vector<Tree> &disco) {
+Counts guide_scopes(Plan &plan, const GuideIndex &guide, ScopeStorage &disco) {
     Counts counts; counts.mapped = plan.mapped;
     for (Id i = 0; i < plan.components.size(); ++i) {
         const auto &c = plan.components[i];
@@ -194,7 +216,7 @@ Counts guide_scopes(Plan &plan, const GuideIndex &guide, std::vector<Tree> &disc
 // of the completion (none when nothing is present); present[a] != 0 marks the
 // present species and held lists them.
 template <class Nearest>
-Counts top_down_scopes(Plan &plan, std::vector<Tree> &disco, size_t n, const Nearest &nearest) {
+Counts top_down_scopes(Plan &plan, ScopeStorage &disco, size_t n, const Nearest &nearest) {
     Counts counts;
     struct Pending { Id component; Bits inherited; };
     std::vector<Pending> pending{{plan.top, {}}};
@@ -245,7 +267,7 @@ Counts top_down_scopes(Plan &plan, std::vector<Tree> &disco, size_t n, const Nea
 }
 
 template <class Nearest>
-void adjust_with(const std::vector<Tree> &genes, std::vector<Tree> &disco, const Tree &guide,
+void adjust_with(const std::vector<Tree> &genes, ScopeStorage disco, const Tree &guide,
                  size_t n, const Config &cfg, Kind kind, size_t minimum, const Nearest &nearest) {
     if (!minimum) throw std::invalid_argument("invalid minimum component size");
     std::unique_ptr<GuideIndex> index;
@@ -261,8 +283,7 @@ void adjust_with(const std::vector<Tree> &genes, std::vector<Tree> &disco, const
         });
         for (auto &plan : plans) for (auto &c : plan.components) {
             if (cardinality(c.observed) < minimum) continue;
-            if (next >= disco.size() || disco[next].leaves.size() != cardinality(c.observed) ||
-                !subset(disco[next].taxa(),c.observed))
+            if (next >= disco.size() || !disco.matches(next,c.observed))
                 throw std::runtime_error("experimental scope/DISCO component order mismatch");
             c.source = next++;
         }
@@ -291,7 +312,7 @@ void adjust_scopes(const std::vector<Tree> &genes, std::vector<Tree> &disco, con
                    size_t minimum) {
     if (kind == Kind::TOP_DOWN && rows.size() != n*n)
         throw std::invalid_argument("top-down scopes require ranked anchors");
-    adjust_with(genes,disco,guide,n,cfg,kind,minimum,
+    adjust_with(genes,ScopeStorage{&disco},guide,n,cfg,kind,minimum,
                 [&rows,n](Id x, const uint8_t *present, const std::vector<Id> &) {
                     for (size_t rank = 0; rank < n; ++rank) {
                         const Id a = rows[size_t(x)*n + rank];
@@ -306,25 +327,34 @@ void adjust_scopes(const std::vector<Tree> &genes, std::vector<Tree> &disco, con
                    const Config &cfg, Kind kind, size_t minimum) {
     if (kind == Kind::TOP_DOWN && (matrix.n != n || lists.n != n))
         throw std::invalid_argument("top-down scopes require the similarity matrix");
-    adjust_with(genes,disco,guide,n,cfg,kind,minimum,
+    adjust_with(genes,ScopeStorage{&disco},guide,n,cfg,kind,minimum,
                 [&](Id x, const uint8_t *present, const std::vector<Id> &held) {
                     return nearest_present(lists,matrix,x,present,held);
                 });
 }
 
-void add_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
-                    const Registry &registry, const Config &cfg, Kind kind) {
+namespace {
+void add_candidates_impl(CandidateSpace &candidates, const std::vector<Tree> &genes,
+                    std::vector<Tree> *owned, const Registry &registry, const Config &cfg, Kind kind) {
     if (cfg.exhaustive) {
         // Same independent exhaustive/cross flags as production. Exhaustive
         // explicitly selects the shared global-completion construction.
-        add_s4_candidates(candidates,genes,registry,cfg);
+        if (owned) add_s4_candidates(candidates,std::move(*owned),registry,cfg);
+        else add_s4_candidates(candidates,genes,registry,cfg);
         return;
     }
     const size_t n = registry.size();
-    // Scope assignment below replaces every retained missing mask. Request
-    // raw components without provisional masks to avoid duplicate scope storage.
-    auto disco = decompose(genes,n,Scope::GLOBAL,cfg);
-    if (disco.trees.empty()) {
+    auto clock=std::chrono::steady_clock::now();
+    auto lap=[&] {
+        auto now=std::chrono::steady_clock::now();
+        double seconds=std::chrono::duration<double>(now-clock).count();
+        clock=now; return seconds;
+    };
+    // Same cuts and component order as decompose; only the compact topology
+    // survives. Experimental scope masks replace the duplication intervals.
+    auto disco = compact_disco(genes,n,Scope::DUPLICATION,"S2 scoped",cfg);
+    const double disco_seconds=lap();
+    if (!disco.size()) {
         if (!cfg.dump_completed.empty()) {
             std::ofstream empty(cfg.dump_completed);
             if (!empty) throw std::runtime_error("cannot open completed-tree dump");
@@ -335,27 +365,53 @@ void add_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
     // Production S2's similarity: one packed half matrix and the nearest-species
     // lists of its completion, no n x n rank table. The anchors are those of
     // sorted_rows (top-down routing reads them even for filtered ancestors).
-    auto matrix = similarity_matrix(disco.trees,n,cfg);
+    auto matrix = compact_similarity(disco,n,cfg);
+    const double matrix_seconds=lap();
     log(cfg,sim_stats.summary());
     const size_t width = completion_list_width();
     CompletionStats completion;
     std::vector<std::vector<Id>> anchors;
+    std::vector<Bits> masks(disco.size());
+    ScopeStorage storage{nullptr,&disco,&masks};
+    auto adjust=[&](const Tree &guide,const NearestLists &lists) {
+        adjust_with(genes,storage,guide,n,cfg,kind,4,
+            [&](Id x,const uint8_t *present,const std::vector<Id> &held) {
+                return nearest_present(lists,matrix,x,present,held);
+            });
+    };
     Tree guide;
+    double scope_seconds=0,anchor_seconds=0,upgma_seconds=0;
     if (kind == Kind::TOP_DOWN) {
         NearestLists lists = nearest_lists(matrix,cfg,width);
-        adjust_scopes(genes,disco.trees,guide,lists,matrix,n,cfg,kind);
-        anchors = completion_anchors(disco.trees,matrix,lists,true,cfg,&completion);
+        anchor_seconds+=lap();
+        adjust(guide,lists);
+        scope_seconds=lap();
+        anchors = compact_anchors(disco,masks,matrix,&lists,cfg,&completion);
+        anchor_seconds+=lap();
         lists = NearestLists();
         guide = upgma(std::move(matrix),cfg);
+        upgma_seconds=lap();
     } else {
         // The guide bounds the scopes, which the completion then reads from
         // the matrix that UPGMA consumes: UPGMA takes a copy (no more than
         // the matrix and rank table of before).
         guide = upgma(SimilarityMatrix(matrix),cfg);
-        adjust_scopes(genes,disco.trees,guide,NearestLists(),matrix,n,cfg,kind);
-        anchors = completion_anchors(disco.trees,matrix,true,cfg,&completion,width);
+        upgma_seconds=lap();
+        adjust(guide,NearestLists());
+        scope_seconds=lap();
+        anchors = compact_anchors(disco,masks,matrix,nullptr,cfg,&completion);
         matrix = SimilarityMatrix();
+        anchor_seconds=lap();
     }
+    // Scope planning is the last consumer of the original node graphs. The
+    // final weight observations already own their compact membership indexes.
+    if (owned) {
+        std::vector<Tree>().swap(*owned);
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    }
+    disco.positions.reset(); // masks now own every required scope
     if (completion.trees) {
         std::ostringstream line;
         line << "Completion anchors: the " << completion.list_width << " nearest species of " << n
@@ -374,24 +430,36 @@ void add_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
     const size_t batch = std::max<size_t>(64,std::min<size_t>(256,size_t(std::max(1,cfg.threads))*8));
     size_t inserted = 0, excluded = 0, complete = 0;
     const size_t before = candidates.sets.records.size();
-    for (size_t from = 0; from < disco.trees.size(); from += batch) {
-        const size_t count = std::min(batch,disco.trees.size()-from);
+    double complete_seconds=0,insert_seconds=0;
+    std::vector<Tree> trees;
+    for (size_t from = 0; from < disco.size(); from += batch) {
+        const size_t count = std::min(batch,disco.size()-from);
+        trees.assign(count,Tree{});
+        parallel_for(count,cfg.threads,[&](size_t i) {
+            disco.tree(from+i,trees[i]);
+            trees[i].missing=std::move(masks[from+i]);
+        });
         for (size_t i = 0; i < count; ++i) {
-            const auto &t = disco.trees[from+i];
+            const auto &t = trees[i];
             const size_t missing = cardinality(t.missing);
             inserted += missing; complete += missing == 0;
             excluded += n-t.leaves.size()-missing;
         }
+        lap();
         parallel_for(count,cfg.threads,[&](size_t i) {
-            complete_tree_anchored(disco.trees[from+i],anchors[from+i],n,true);
+            complete_tree_anchored(trees[i],anchors[from+i],n,true);
             std::vector<Id>().swap(anchors[from+i]);
         });
+        complete_seconds+=lap();
+        // Current S2's duplicate-aware preparation/lookups on workers and
+        // deterministic interning, retaining only compact novel exemplars.
+        candidates.add_trees(trees,false,cfg.threads);
         for (size_t i = 0; i < count; ++i) {
-            auto &t = disco.trees[from+i];
+            auto &t = trees[i];
             if (dump) dump << newick(t,registry) << '\n';
-            candidates.add_tree(t,false);
             t = Tree{}; // topology dies immediately after deterministic extraction
         }
+        insert_seconds+=lap();
     }
     const size_t after = candidates.sets.records.size();
     candidates.add_tree(guide,false);
@@ -401,5 +469,21 @@ void add_candidates(CandidateSpace &candidates, const std::vector<Tree> &genes,
             << after-before << " DISCO, +" << candidates.sets.records.size()-after
             << " UPGMA; " << candidates.splits.size() << " unique local splits";
     log(cfg,message.str());
+    std::ostringstream stages;
+    stages << "Candidate stages: DISCO " << disco_seconds << " s, triplet similarity "
+           << matrix_seconds << " s, completion anchors " << anchor_seconds << " s, UPGMA "
+           << upgma_seconds << " s, completion " << complete_seconds
+           << " s, candidate insertion " << insert_seconds << " s";
+    log(cfg,stages.str());
+    log(cfg,"Experimental scope planning: "+std::to_string(scope_seconds)+" s");
+}
+}
+void add_candidates(CandidateSpace &candidates,const std::vector<Tree> &genes,
+                    const Registry &registry,const Config &cfg,Kind kind) {
+    add_candidates_impl(candidates,genes,nullptr,registry,cfg,kind);
+}
+void add_candidates(CandidateSpace &candidates,std::vector<Tree> &&genes,
+                    const Registry &registry,const Config &cfg,Kind kind) {
+    add_candidates_impl(candidates,genes,&genes,registry,cfg,kind);
 }
 } // namespace stelar::scope_experiment

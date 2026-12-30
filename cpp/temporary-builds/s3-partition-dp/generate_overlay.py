@@ -16,7 +16,7 @@ def replace_once(text, old, new):
 
 def generate():
     source = SOURCE.read_text()
-    helper = (HERE / "partition_dp.inc").read_text()
+    helper = (HERE / "partition_dp.inc").read_text() + "\n" + (HERE / "partition_groups.inc").read_text()
     source = replace_once(source, "\n} // namespace\n\nnamespace {\n// owned: the caller's gene trees",
                           "\n" + helper + "\n} // namespace\n\nnamespace {\n// owned: the caller's gene trees")
     source = replace_once(
@@ -26,17 +26,11 @@ def generate():
         "        start = std::chrono::steady_clock::now();\n"
         "        const size_t nonempty = attach_partition_groups(tree, groups, edges, matrices, cfg);\n"
         "        std::vector<Matrix>().swap(matrices);",
-        "        // Each partition DP releases its restricted forest before scoring.\n"
-        "        size_t nonempty = 0;\n"
-        "        for (size_t i = 0; i < edges.size(); ++i) {\n"
-        "            if (groups[i].empty())\n"
-        "                continue;\n"
-        "            ++nonempty;\n"
-        "            const Id partition =\n"
-        "                compact ? partition_triplet_dp(tree, compact_genes, disco, registry, groups[i], cfg)\n"
-        "                        : partition_triplet_dp(tree, genes, disco, registry, groups[i], cfg);\n"
-        "            attach_partition(tree, edges[i], partition);\n"
-        "        }")
+        "        // Reuse the placement forest; one disjoint-group distribution,\n"
+        "        // compact local inputs, deterministic GPU DP and attachment.\n"
+        "        const size_t nonempty = compact\n"
+        "            ? attach_partition_dps(tree,compact_genes,disco,registry,groups,edges,cfg,dense?&forest:nullptr)\n"
+        "            : attach_partition_dps(tree,genes,disco,registry,groups,edges,cfg,dense?&forest:nullptr);")
     source = replace_once(source,
                           '    JavaRandom random(cfg.seed);',
                           '    log(cfg, "Temporary S3: partition trees use subset-local triplet DP");\n'

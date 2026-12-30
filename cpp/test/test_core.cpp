@@ -205,7 +205,7 @@ static void parallel_preparation() {
         auto expected = build_observations(genes, mode, 1);
         for (int threads : {4, 7, 4})
             same_observations(expected, build_observations(genes, mode, threads));
-        check(build_observations({}, mode, 4).partitions.empty(),
+        check(build_observations(std::vector<Tree>{}, mode, 4).partitions.empty(),
               "empty parallel observation preparation");
         auto physical = build_observations({templates[1]}, mode, 4);
         check(physical.partitions.size() == (mode == Intersection::I2 ? 2U : 1U),
